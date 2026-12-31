@@ -1,0 +1,3253 @@
+diff --git a/albumentations/batch/__init__.py b/albumentations/batch/__init__.py
+index 6c4ff4f831c6fae05f312dec4d03191fbdd5da07..52577d3f1fcba28499831570de05e5b603127312 100644
+--- a/albumentations/batch/__init__.py
++++ b/albumentations/batch/__init__.py
+@@ -1,4 +1,11 @@
+-"""Operations on collated PyTorch batches."""
++"""Operations on collated PyTorch batches.
++
++CUDA samplers serialize their draws across threads. A nested CUDA draw on the same thread raises
++RuntimeError, even with another generator, since handles may share state. CPU sampling remains
++independent. Do not wait for another CUDA sampler from a callback inside a draw. Coordinate direct
++generator use outside these APIs yourself. Samplers that clone generator state must run outside
++CUDA graph capture. Replay their plans with the corresponding apply function.
++"""
+ 
+ from .brightness_contrast import BrightnessContrastPlan, apply_brightness_contrast, sample_brightness_contrast
+ from .cutmix import CutMixPlan, apply_cutmix, sample_cutmix
+diff --git a/albumentations/batch/_brightness_contrast_cuda.py b/albumentations/batch/_brightness_contrast_cuda.py
+index 5172fab3e7dbd8a387975f150edee3b1164183fc..ca3a64096c7a48e2896a1110fb65483955916670 100644
+--- a/albumentations/batch/_brightness_contrast_cuda.py
++++ b/albumentations/batch/_brightness_contrast_cuda.py
+@@ -1,7 +1,13 @@
+ """CUDA kernel that applies per-sample contrast and brightness in one pass."""
+ 
++import errno
++import os
++import sys
++from collections.abc import Callable
++from functools import lru_cache
+ from importlib import import_module
+-from typing import Any
++from subprocess import CalledProcessError
++from typing import Any, cast
+ 
+ import torch
+ from torch import Tensor
+@@ -16,6 +22,8 @@ if ptxas_error := getattr(import_module("triton.runtime.errors"), "PTXASError",
+ BLOCK_SIZE = 1024
+ MAX_BATCH_SIZE = 2**16 - 1
+ SPLITS = 16
++# Keep the roundoff from serial positive FP32 additions below 2e-6 of full scale.
++_MAX_SERIAL_TERMS = 32
+ 
+ 
+ @triton.jit
+@@ -92,3 +100,288 @@ def brightness_contrast(values: Tensor, contrast: Tensor, offset: Tensor, bright
+             enable_fp_fusion=False,
+         )
+     return output
++
++
++_MAX_GRID_X = 2**31 - 1
++_Launch = Callable[..., None]
++
++
++@triton.jit
++def _wide_plane_sums_kernel(
++    values: tl.tensor,
++    partial: tl.tensor,
++    plane_size: tl.tensor,
++    chunk: tl.tensor,
++    splits: tl.tensor,
++    block_size: tl.constexpr,
++) -> None:
++    plane = tl.program_id(0).to(tl.int64)
++    split = tl.program_id(1).to(tl.int64)
++    total = tl.zeros([block_size], dtype=tl.float64)
++    for offset in range(0, chunk, block_size):
++        index = split * chunk + offset + tl.arange(0, block_size).to(tl.int64)
++        total += tl.load(values + plane * plane_size + index, index < plane_size, other=0).to(tl.float64)
++    tl.store(partial + plane * splits + split, tl.sum(total, axis=0).to(tl.float32))
++
++
++@triton.jit
++def _slice_offsets_kernel(
++    partial: tl.tensor,
++    contrast: tl.tensor,
++    offsets: tl.tensor,
++    pixels: tl.tensor,
++    channels: tl.tensor,
++    depth: tl.tensor,
++    splits: tl.constexpr,
++) -> None:
++    index = tl.program_id(0).to(tl.int64)
++    row = index // depth
++    level = index % depth
++    positions = tl.arange(0, splits).to(tl.int64)
++    sums = tl.zeros([splits], tl.float32)
++    for channel in range(channels):
++        rgb = tl.where(channel == 0, 0.299, tl.where(channel == 1, 0.587, 0.114))
++        weight = tl.where(channels == 3, rgb, 1.0 / channels)
++        plane = (row * channels + channel) * depth + level
++        sums += weight * tl.load(partial + plane * splits + positions)
++    mean = tl.sum(sums, 0) / pixels
++    tl.store(offsets + index, mean * (1.0 - tl.load(contrast + row)))
++
++
++@triton.jit
++def _volume_blend_kernel(
++    values: tl.tensor,
++    brightness: tl.tensor,
++    contrast: tl.tensor,
++    offsets: tl.tensor,
++    output: tl.tensor,
++    pixels: tl.tensor,
++    channels: tl.tensor,
++    depth: tl.tensor,
++    count: tl.tensor,
++    block_size: tl.constexpr,
++) -> None:
++    index = tl.program_id(0).to(tl.int64) * block_size + tl.arange(0, block_size).to(tl.int64)
++    valid = index < count
++    plane = index // pixels
++    row = (plane // depth) // channels
++    level = plane % depth
++    value = tl.load(values + index, valid, other=0.0).to(tl.float32)
++    shifted = value * tl.load(contrast + row, valid, other=0.0) + tl.load(
++        offsets + row * depth + level, valid, other=0.0
++    )
++    scaled = tl.minimum(tl.maximum(shifted, 0.0), 1.0) * tl.load(brightness + row, valid, other=0.0)
++    tl.store(output + index, tl.minimum(tl.maximum(scaled, 0.0), 1.0), valid)
++
++
++def _volume_grid_fits(planes: int, blocks: int) -> bool:
++    return 0 < planes <= _MAX_GRID_X and 0 < blocks <= _MAX_GRID_X and SPLITS <= MAX_BATCH_SIZE
++
++
++def _synchronous_compiler() -> bool:
++    if getattr(triton, "AsyncCompileMode", None) is None:
++        return True
++    compiler = getattr(triton.runtime, "_async_compile", None)
++    read_mode = getattr(getattr(compiler, "active_mode", None), "get", None)
++    return callable(read_mode) and read_mode() is None
++
++
++class _VolumeUnavailableError(RuntimeError):
++    """A cache hook cancelled compilation before launch."""
++
++
++_VOLUME_COMPILATION_ERRORS: tuple[type[Exception], ...] = (_VolumeUnavailableError, *COMPILATION_ERRORS)
++_PREPARATION_ERRORS: tuple[type[Exception], ...] = (
++    *_VOLUME_COMPILATION_ERRORS,
++    AssertionError,
++    RuntimeError,
++    OSError,
++    CalledProcessError,
++)
++
++
++def _prepare_launch(kernel: Any, grid: tuple[int, int, int], *args: Any) -> _Launch:
++    compiled = kernel.warmup(*args, grid=grid, enable_fp_fusion=False)
++    if compiled is None:
++        raise _VolumeUnavailableError
++    # Indexing the compiled kernel resolves its driver handles without launching.
++    return cast("_Launch", compiled[grid])
++
++
++@lru_cache(maxsize=256)
++def _volume_kernels(
++    device: torch.device,
++    shape: torch.Size,
++) -> tuple[_Launch, _Launch, _Launch]:
++    """Prepare a complete set of launches. Cache only successes on this device."""
++    batch, channels, depth, height, width = shape
++    pixels = height * width
++    planes = batch * channels * depth
++    count = planes * pixels
++    chunk = triton.cdiv(pixels, SPLITS * BLOCK_SIZE) * BLOCK_SIZE
++    fp32 = torch.float32
++    with torch.cuda.device(device):
++        # Long lanes can lose every small contribution after a bright region. Widen only the
++        # register sums, keeping the existing FP32 partials, grid and workspace.
++        reduce_planes = _prepare_launch(
++            _wide_plane_sums_kernel if chunk > BLOCK_SIZE * _MAX_SERIAL_TERMS else _partial_sums_kernel,
++            (planes, SPLITS, 1),
++            torch.float16,
++            fp32,
++            pixels,
++            chunk,
++            SPLITS,
++            BLOCK_SIZE,
++        )
++        reduce_channels = _prepare_launch(
++            _slice_offsets_kernel,
++            (batch * depth, 1, 1),
++            fp32,
++            fp32,
++            fp32,
++            pixels,
++            1 if channels > _MAX_SERIAL_TERMS else channels,
++            depth,
++            SPLITS,
++        )
++        blend = _prepare_launch(
++            _volume_blend_kernel,
++            (triton.cdiv(count, BLOCK_SIZE), 1, 1),
++            torch.float16,
++            fp32,
++            fp32,
++            fp32,
++            torch.float16,
++            pixels,
++            channels,
++            depth,
++            count,
++            BLOCK_SIZE,
++        )
++    return reduce_planes, reduce_channels, blend
++
++
++def _forget_tool(lookup: object) -> None:
++    # Triton can cache an executable path before running it, or a failed version probe.
++    clear = getattr(lookup, "cache_clear", None)
++    if callable(clear):
++        clear()
++
++
++def _host_build_rejected(error: CalledProcessError) -> bool:
++    # subprocess.check_call reports the actual command. Require the compiler's
++    # command object, not just a matching basename in a hook or a cache helper.
++    trace = error.__traceback__
++    while trace is not None:
++        frame = trace.tb_frame
++        if frame.f_globals.get("__name__") == "triton.runtime.build" and frame.f_code.co_name == "_build":
++            if error.cmd is not frame.f_locals.get("cc_cmd") or not error.cmd:
++                return False
++            if error.cmd[0] != frame.f_locals.get("cc"):
++                return False
++            _forget_tool(frame.f_globals.get("_find_compiler"))
++            return True
++        trace = trace.tb_next
++    return False
++
++
++def _missing_tool(error: OSError) -> bool:
++    # Restrict recovery to a failed executable lookup. A file with the same
++    # basename can also be part of an unrelated cache or user hook.
++    if error.errno not in {errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENOEXEC, errno.EPERM} or not error.filename:
++        return False
++    executable = os.fsdecode(error.filename)
++    trace = error.__traceback__
++    tool = None
++    while trace is not None:
++        frame = trace.tb_frame
++        module = frame.f_globals.get("__name__", "")
++        name = frame.f_code.co_name
++        if module.startswith("triton."):
++            tool = frame
++        if module == "subprocess" and name == "_execute_child" and tool is not None:
++            args = frame.f_locals
++            if args.get("cwd") is not None or os.fsdecode(args.get("executable") or "") != executable:
++                return False
++            source = tool.f_globals["__name__"], tool.f_code.co_name
++            if source == ("triton.runtime.build", "_build") and tool.f_locals.get("cc") == executable:
++                _forget_tool(tool.f_globals.get("_find_compiler"))
++                return True
++            return source in {
++                ("triton.backends.nvidia.compiler", "make_cubin"),
++                ("triton.backends.nvidia.compiler", "get_ptxas_version"),
++                ("triton.backends.nvidia.driver", "libcuda_dirs"),
++                ("triton.knobs", "from_path"),
++            }
++        trace = trace.tb_next
++    return False
++
++
++def _check_compiler_failure(error: BaseException, caller: BaseException | None) -> None:
++    # Triton can wrap a memory failure with either 'from exc' or 'from None'.
++    # An exception handled by the caller may also appear at the end of the chain.
++    visited: set[int] = set()
++    cause: BaseException | None = error
++    while cause is not None and cause is not caller and id(cause) not in visited:
++        visited.add(id(cause))
++        if isinstance(cause, (MemoryError, torch.OutOfMemoryError, OSError, KeyboardInterrupt, SystemExit)):
++            raise cause
++        if isinstance(cause, CalledProcessError) and not 0 < cause.returncode < 128:
++            raise cause
++        cause = cause.__cause__ or cause.__context__
++
++
++def _unavailable_preparation(error: Exception, caller: BaseException | None) -> bool:
++    if isinstance(error, OSError):
++        return _missing_tool(error)
++    if isinstance(error, (*_VOLUME_COMPILATION_ERRORS, CalledProcessError)):
++        _check_compiler_failure(error, caller)
++        return not isinstance(error, CalledProcessError) or _host_build_rejected(error)
++    if isinstance(error, AssertionError):
++        return str(error).startswith("libcuda.so cannot found!")
++    if isinstance(error, RuntimeError) and str(error) in {"Cannot find ptxas", "Cannot find ptxas-blackwell"}:
++        tool = getattr(getattr(triton, "knobs", None), "NvidiaTool", None)
++        _forget_tool(getattr(tool, "from_path", None))
++        return True
++    return isinstance(error, RuntimeError) and str(error).startswith(
++        ("Failed to find C compiler.", "Failed to find C++ compiler.")
++    )
++
++
++def _prepare_volume(values: Tensor) -> tuple[_Launch, _Launch, _Launch] | None:
++    caller = sys.exception()
++    try:
++        return _volume_kernels(values.device, values.shape)
++    except _PREPARATION_ERRORS as error:
++        if _unavailable_preparation(error, caller):
++            return None
++        raise
++
++
++def apply_volume(values: Tensor, brightness: Tensor, contrast: Tensor) -> Tensor | None:
++    """Use three precompiled launches for a contiguous float16 volume or decline before allocating the output."""
++    batch, channels, depth, height, width = values.shape
++    pixels = height * width
++    count = values.numel()
++    if not _volume_grid_fits(batch * channels * depth, triton.cdiv(count, BLOCK_SIZE)) or not _synchronous_compiler():
++        return None
++    # warmup with dtype arguments assumes 16-byte-aligned pointers, including offset views.
++    if any(tensor.data_ptr() % 16 for tensor in (values, brightness, contrast)):
++        return None
++    kernels = _prepare_volume(values)
++    if kernels is None:
++        return None
++    reduce_planes, reduce_channels, blend = kernels
++    partial = torch.empty((batch, channels, depth, SPLITS), device=values.device, dtype=torch.float32)
++    offsets = torch.empty((batch, depth), device=values.device, dtype=torch.float32)
++    result = torch.empty_like(values)
++    chunk = triton.cdiv(pixels, SPLITS * BLOCK_SIZE) * BLOCK_SIZE
++    with torch.cuda.device(values.device):
++        reduce_planes(values, partial, pixels, chunk, SPLITS, BLOCK_SIZE)
++        # Average non-RGB partials in parallel before the slice reduction. This adds
++        # only B * D * SPLITS floats and keeps small channels next to much larger ones.
++        if channels > _MAX_SERIAL_TERMS:
++            partial = partial.mean(dim=1, keepdim=True)
++        reduce_channels(partial, contrast, offsets, pixels, partial.size(1), depth, SPLITS)
++        blend(values, brightness, contrast, offsets, result, pixels, channels, depth, count, BLOCK_SIZE)
++    return result
+diff --git a/albumentations/batch/_sampling.py b/albumentations/batch/_sampling.py
+index e5fe82bd767bd4ee5cadd88d34a6007e291f2f95..6d91923e2b51945756395ff3cb7f2fad730e7251 100644
+--- a/albumentations/batch/_sampling.py
++++ b/albumentations/batch/_sampling.py
+@@ -1,6 +1,60 @@
+ """Synchronization for batch samplers that replace the state of a CUDA generator."""
+ 
+-from threading import Lock
++from __future__ import annotations
++
++from functools import wraps
++from threading import Lock, local
++from typing import TYPE_CHECKING, TypeVar, TypeVarTuple
++
++import torch
++
++if TYPE_CHECKING:
++    from collections.abc import Callable
++
++_Args = TypeVarTuple("_Args")
++_Result = TypeVar("_Result")
++
++
++class _SamplingState(local):
++    active = False
++
+ 
+ # A single handle may be shared across different operations.
+ _CUDA_SAMPLE_LOCK = Lock()
++_sampling_state = _SamplingState()
++
++
++def _cuda_sampling(draw: Callable[[*_Args], _Result]) -> Callable[[*_Args], _Result]:
++    # Keep the native lock context and avoid a generator context manager on each short draw.
++    @wraps(draw)
++    def guarded(*args: *_Args) -> _Result:
++        # A callback can reenter even with a distinct handle sharing the same state.
++        if _sampling_state.active:
++            raise RuntimeError("Reentrant CUDA sampling is not supported.")
++        try:
++            _sampling_state.active = True
++            # CPython 3.11 traces a multiline with again before __exit__, outside its cleanup handler.
++            with _CUDA_SAMPLE_LOCK: result = draw(*args)  # noqa: E701  # fmt: skip
++            # Protect the normal reset too, in case an interrupt arrives just after unlock.
++            _sampling_state.active = False
++        except BaseException:
++            _sampling_state.active = False
++            raise
++        return result
++
++    return guarded
++
++
++def _is_cuda_generator(generator: torch.Generator) -> bool:
++    return isinstance(generator, torch.Generator) and generator.device.type == "cuda"
++
++
++@_cuda_sampling
++def _cuda_rand(size: tuple[int, ...], device: torch.device, generator: torch.Generator) -> torch.Tensor:
++    return torch.rand(size, generator=generator, device=device, dtype=torch.float32)
++
++
++def _sample_uniform(size: tuple[int, ...], device: torch.device, generator: torch.Generator) -> torch.Tensor:
++    if _is_cuda_generator(generator):
++        return _cuda_rand(size, device, generator)
++    return torch.rand(size, generator=generator, device=device, dtype=torch.float32)
+diff --git a/albumentations/batch/brightness_contrast.py b/albumentations/batch/brightness_contrast.py
+index a015537b7feda739a9da5abeee56a3f013c7f792..d863d770123021dbc36cbe65e7b61aecfb64c99f 100644
+--- a/albumentations/batch/brightness_contrast.py
++++ b/albumentations/batch/brightness_contrast.py
+@@ -1,18 +1,37 @@
+-"""Sample and apply per-sample brightness and contrast factors for a collated image batch."""
++"""Sample and apply per-sample brightness and contrast factors for collated images and volumes."""
+ 
+ from __future__ import annotations
+ 
++import dis
+ import sys
+ from dataclasses import dataclass
+ from functools import cache
++from importlib import import_module
++from itertools import product
++from numbers import Real
++from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
+ import torch
++from torch.autograd.forward_ad import unpack_dual
++
++from ._sampling import _cuda_sampling
+ 
+ if TYPE_CHECKING:
+-    from types import ModuleType
++    from collections.abc import Callable, Iterator
++    from types import ModuleType, TracebackType
++
++_are_functorch_transforms_active: Callable[[], bool] | None
++_is_tracing: Callable[[], bool] | None
++is_in_torch_dispatch_mode: Callable[[], bool] | None
++try:
++    from torch._C import _are_functorch_transforms_active, _is_tracing
++    from torch.utils._python_dispatch import is_in_torch_dispatch_mode
++except ImportError:
++    _are_functorch_transforms_active = _is_tracing = is_in_torch_dispatch_mode = None
+ 
+ _DTYPES = frozenset({torch.uint8, torch.float16, torch.float32})
++_VOLUME_RANK = 5
+ _IMAGE_RANK = 4
+ _MASK_RANK = 3
+ _RGB_CHANNELS = 3
+@@ -25,13 +44,61 @@ _FLOAT32_MAX = torch.finfo(torch.float32).max
+ class BrightnessContrastPlan:
+     """One brightness and one contrast factor per sample, both float32 tensors of shape (B,).
+ 
+-    A factor of 1 leaves the sample unchanged.
++    A pair of ones leaves the sample unchanged. Each volume shares its pair across depth. Replaying a plan on a
++    different input recomputes the slice means.
+     """
+ 
+     brightness: torch.Tensor
+     contrast: torch.Tensor
+ 
+ 
++def _sampling_device(device: torch.device | str, generator: torch.Generator) -> torch.device:
++    if not isinstance(generator, torch.Generator):
++        raise TypeError("Brightness and contrast require an explicit torch.Generator.")
++    source = generator.device
++    source_index = torch.cuda.current_device() if source.type == "cuda" and source.index is None else source.index
++    message = "Brightness and contrast require a generator on the batch's CPU or CUDA device."
++    if isinstance(device, str):
++        # Check the text first. torch.device can narrow cuda:256 to cuda:0.
++        if device.startswith("cuda:") and device != f"cuda:{source_index}":
++            raise ValueError(message)
++        try:
++            device = torch.device(device)
++        except RuntimeError as error:
++            raise ValueError(message) from error
++    if not isinstance(device, torch.device) or device.type != source.type or device.type not in ("cpu", "cuda"):
++        raise ValueError(message)
++    if device.type == "cuda":
++        index = torch.cuda.current_device() if device.index is None else device.index
++        if source_index != index:
++            raise ValueError(message)
++    if generator is torch.default_generator or (
++        device.type == "cuda"
++        and source_index is not None
++        and source_index < len(torch.cuda.default_generators)
++        and generator is torch.cuda.default_generators[source_index]
++    ):
++        raise ValueError("Brightness and contrast require a private generator. Default generators are global.")
++    return device
++
++
++def _adjustment_range(bounds: tuple[float, float], name: str) -> tuple[float, float]:
++    message = f"Brightness and contrast require -1 <= {name} minimum <= maximum, as float32 values."
++    if not isinstance(bounds, (tuple, list)) or len(bounds) != 2:
++        raise ValueError(message)
++    low, high = bounds
++    if (
++        not isinstance(low, (float, int, Real))
++        or not isinstance(high, (float, int, Real))
++        or not -1 <= low <= high <= _FLOAT32_MAX
++    ):
++        raise ValueError(message)
++    low, high = float(low), float(high)
++    if high - low > _FLOAT32_MAX:
++        raise ValueError(message)
++    return low, high
++
++
+ def sample_brightness_contrast(
+     *,
+     batch_size: int,
+@@ -41,12 +108,14 @@ def sample_brightness_contrast(
+     contrast_range: tuple[float, float] = (-0.2, 0.2),
+     p: float = 0.5,
+ ) -> BrightnessContrastPlan:
+-    """Draw independent brightness and contrast factors for every sample.
++    """Draw independent brightness and contrast factors for each image or volume. One decision selects both adjustments
++    for all slices of a volume.
+ 
+     Args:
+         batch_size (int): Number of samples in the batch.
+         device (torch.device): Device of the input batch and generator.
+-        generator (torch.Generator): Random generator used for every draw.
++        generator (torch.Generator): Private generator used for every draw, including at p=0.
++            Sampling advances only this handle. CUDA state shared with other handles is separated on success.
+         brightness_range (tuple[float, float]): Range of the brightness adjustment; the factor is `1 + adjustment`.
+             Both endpoints must be at least -1 and, with their span, representable in float32. Defaults to (-0.2, 0.2).
+         contrast_range (tuple[float, float]): Range of the contrast adjustment; the factor is `1 + adjustment`.
+@@ -57,7 +126,9 @@ def sample_brightness_contrast(
+         BrightnessContrastPlan: Factors equal to 1 for samples that are not adjusted.
+ 
+     Raises:
+-        ValueError: If the batch size, ranges or probability are invalid.
++        TypeError: If the generator is missing or invalid.
++        ValueError: If the batch size, ranges, probability or generator device are invalid, or the generator is global.
++        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
+ 
+     Examples:
+         >>> import torch
+@@ -70,36 +141,82 @@ def sample_brightness_contrast(
+         torch.Size([2, 3, 4, 4])
+ 
+     """
+-    if batch_size < 1:
++    if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size < 1:
+         raise ValueError("Brightness and contrast require a positive batch size.")
+-    for name, (low, high) in (("brightness_range", brightness_range), ("contrast_range", contrast_range)):
+-        if not (-1 <= low <= high <= _FLOAT32_MAX and high - low <= _FLOAT32_MAX):
+-            raise ValueError(f"Brightness and contrast require -1 <= {name} minimum <= maximum, as float32 values.")
+-    if not 0 <= p <= 1:
++    device = _sampling_device(device, generator)
++    low_b, high_b = _adjustment_range(brightness_range, "brightness_range")
++    low_c, high_c = _adjustment_range(contrast_range, "contrast_range")
++    if not isinstance(p, (float, int, Real)) or not 0 <= p <= 1:
+         raise ValueError("Brightness and contrast require 0 <= p <= 1.")
++    probability = float(p)
++    if device.type == "cpu":
++        return _draw_plan(batch_size, device, generator, probability, low_b, high_b, low_c, high_c)
++    return _draw_cuda_plan(batch_size, device, generator, probability, low_b, high_b, low_c, high_c)
++
++
++@_cuda_sampling
++def _draw_cuda_plan(
++    batch_size: int,
++    device: torch.device,
++    generator: torch.Generator,
++    probability: float,
++    low_b: float,
++    high_b: float,
++    low_c: float,
++    high_c: float,
++) -> BrightnessContrastPlan:
++    # Distinct CUDA handles can share the global state. Publish only a completed draw.
++    private = generator.clone_state()
++    draws = torch.rand((3, batch_size), generator=private, device=device, dtype=torch.float32)
++    first, second, selection = draws.unbind()
++    # Apply each operation to both rows in one launch. Keep FP32 rounding between the two operations.
++    brightness, contrast = torch._foreach_mul((first, second), [high_b - low_b, high_c - low_c])  # noqa: SLF001
++    torch._foreach_add_((brightness, contrast), [1 + low_b, 1 + low_c])
++    if probability < 1:
++        skipped = selection >= probability
++        brightness.masked_fill_(skipped, 1)
++        contrast.masked_fill_(skipped, 1)
++    plan = BrightnessContrastPlan(brightness, contrast)
++    generator.graphsafe_set_state(private)
++    return plan
++
++
++def _draw_plan(
++    batch_size: int,
++    device: torch.device,
++    generator: torch.Generator,
++    probability: float,
++    low_b: float,
++    high_b: float,
++    low_c: float,
++    high_c: float,
++) -> BrightnessContrastPlan:
+     draws = torch.rand((3, batch_size), generator=generator, device=device, dtype=torch.float32)
+-    selected = draws[2] < p
+-    brightness = 1 + brightness_range[0] + (brightness_range[1] - brightness_range[0]) * draws[0]
+-    contrast = 1 + contrast_range[0] + (contrast_range[1] - contrast_range[0]) * draws[1]
+-    one = torch.ones((), device=device)
+-    return BrightnessContrastPlan(torch.where(selected, brightness, one), torch.where(selected, contrast, one))
++    skipped = draws[2] >= probability
++    brightness = (draws[0] * (high_b - low_b)).add_(1 + low_b).masked_fill_(skipped, 1)
++    contrast = (draws[1] * (high_c - low_c)).add_(1 + low_c).masked_fill_(skipped, 1)
++    return BrightnessContrastPlan(brightness, contrast)
+ 
+ 
+-@torch.no_grad()
+ def apply_brightness_contrast(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
+-    """Adjust contrast around each sample's mean, then brightness, with per-sample factors.
++    """Adjust contrast around each image or depth slice's mean, then scale brightness. A shared pair of factors
++    changes exposure consistently across a volume while preserving differences in slice illumination.
+ 
+     Each sample computes `clip(brightness * clip(contrast * x + (1 - contrast) * mean))` in float32, where the mean is
+     the BT.601 luminance mean for three channels and the channel average otherwise. Values are clipped to [0, 255] for
+     uint8 and [0, 1] for float16 and float32. uint8 samples floor the intermediate result and truncate the output,
+     matching torchvision's sequential uint8 operations. The input is left untouched.
+ 
++    Volume calculations use float32 and round once to the output dtype. For the default adjustment ranges, compare
++    with the CPU float32 transform using absolute tolerance 1e-5 for float32 or 2**-10 after rounding to float16.
++
+     Args:
+-        values (torch.Tensor): uint8, float16 or float32 tensor shaped [B, C, H, W] or [B, H, W].
+-        plan (BrightnessContrastPlan): One brightness and contrast factor per sample on the input device.
++        values (torch.Tensor): uint8, float16 or float32 tensor shaped [B, C, H, W] or [B, H, W], or a strided float16
++            or float32 volume batch shaped [B, C, D, H, W] on CPU or CUDA. Floating values must be in [0, 1].
++        plan (BrightnessContrastPlan): One float32 brightness and contrast factor per sample on the input device.
+ 
+     Returns:
+-        torch.Tensor: A tensor with the input shape and dtype.
++        torch.Tensor: An independent, non-inference tensor with the input shape and dtype, outside autograd.
+ 
+     Raises:
+         ValueError: If the dtype or rank is unsupported or the plan does not hold one factor per sample.
+@@ -111,8 +228,34 @@ def apply_brightness_contrast(values: torch.Tensor, plan: BrightnessContrastPlan
+         >>> plan = BrightnessContrastPlan(torch.tensor([1.0, 0.5]), torch.tensor([1.0, 1.0]))
+         >>> apply_brightness_contrast(images, plan)[:, 0, 0, 0].tolist()
+         [100, 50]
++        >>> from albumentations.batch import sample_brightness_contrast
++        >>> volumes = torch.tensor([0.2, 0.8]).view(1, 1, 2, 1, 1).expand(2, 1, 2, 4, 4)
++        >>> fixed = sample_brightness_contrast(
++        ...     batch_size=2, device=volumes.device, generator=torch.Generator().manual_seed(137),
++        ...     brightness_range=(0.0, 0.0), contrast_range=(-1.0, -1.0), p=1.0,
++        ... )
++        >>> torch.allclose(apply_brightness_contrast(volumes, fixed), volumes)
++        True
++        >>> flipped = volumes.flip(2)
++        >>> torch.allclose(apply_brightness_contrast(flipped, fixed), flipped)
++        True
+ 
+     """
++    if torch.is_inference_mode_enabled():
++        # A later model backward may need to save the output.
++        with torch.inference_mode(False):
++            return _apply(values, plan)
++    return _apply(values, plan)
++
++
++@torch.no_grad()
++def _apply(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
++    if values.ndim == _VOLUME_RANK:
++        _validate_volume(values, plan)
++        values = _primal(values)
++        if not values.numel():
++            return values.clone()
++        return _apply_volume(values, _primal(plan.brightness), _primal(plan.contrast))
+     if (
+         values.dtype not in _DTYPES
+         or values.ndim not in (_MASK_RANK, _IMAGE_RANK)
+@@ -123,27 +266,298 @@ def apply_brightness_contrast(values: torch.Tensor, plan: BrightnessContrastPlan
+             "Brightness and contrast need a uint8, float16 or float32 [B, C, H, W] or [B, H, W] batch and one "
+             "brightness and contrast factor per sample."
+         )
+-    values = values.detach()
++    values = _primal(values)
+     if values.numel() == 0:
+         return values.clone()
+-    brightness = plan.brightness.to(device=values.device, dtype=torch.float32).contiguous()
+-    contrast = plan.contrast.to(device=values.device, dtype=torch.float32).contiguous()
+-    offset = (_sample_means(values) * (1 - contrast)).contiguous()
++    brightness = _primal(plan.brightness).to(device=values.device, dtype=torch.float32).resolve_neg().contiguous()
++    contrast = _primal(plan.contrast).to(device=values.device, dtype=torch.float32).resolve_neg().contiguous()
++    # CPU reductions widen the input. Keep that owned copy for the two pointwise steps.
++    source = values.float() if values.device.type == "cpu" else values
++    offset = (_sample_means(source) * (1 - contrast)).contiguous()
+     if (fused := _blend_with_cuda(values, contrast, offset, brightness)) is not None:
+         return fused
+     shape = (len(values),) + (1,) * (values.ndim - 1)
+     top = 255.0 if values.dtype is torch.uint8 else 1.0
+-    result = (values.float() * contrast.view(shape) + offset.view(shape)).clamp_(0, top)
++    gain = contrast.view(shape)
++    result = values * gain if values.dtype is torch.float32 else source.float().mul_(gain)
++    result.add_(offset.view(shape)).clamp_(0, top)
+     if values.dtype is torch.uint8:
+         result.floor_()
+-    return (result * brightness.view(shape)).clamp_(0, top).to(values.dtype)
++    return result.mul_(brightness.view(shape)).clamp_(0, top).to(values.dtype)
++
++
++def _primal(tensor: torch.Tensor) -> torch.Tensor:
++    # no_grad alone leaves forward-mode tangents attached.
++    return tensor.detach() if tensor.requires_grad else unpack_dual(tensor).primal
++
++
++def _validate_volume(values: torch.Tensor, plan: BrightnessContrastPlan) -> None:
++    if (
++        values.dtype not in (torch.float16, torch.float32)
++        or values.device.type not in ("cpu", "cuda")
++        or values.layout != torch.strided
++        or any(
++            not isinstance(field, torch.Tensor)
++            or field.device != values.device
++            or field.layout != torch.strided
++            or field.dtype != torch.float32
++            or field.shape != (len(values),)
++            for field in (plan.brightness, plan.contrast)
++        )
++    ):
++        raise ValueError(
++            "Brightness and contrast need a strided float16 or float32 [B, C, D, H, W] batch and two float32 "
++            "vectors of length B on the same CPU or CUDA device."
++        )
++
++
++# Dependencies imported directly by AX. For transitive failures inspect the actual
++# import instruction in the installed Triton, whose internal module names can change.
++_TRITON_COMPONENTS = {
++    "triton",
++    "triton.language",
++    "triton.compiler.errors",
++    "triton.runtime.errors",
++    "triton._C.libtriton",
++}
++_TRITON_API = {
++    "triton": {"jit", "cdiv", "language", "runtime"},
++    "triton.language": {"tensor", "constexpr"},
++    "triton._C.libtriton": {"getenv", "getenv_bool", "get_cache_invalidating_env_vars"},
++    "triton.compiler.errors": {"CompilationError"},
++}
++
++
++def _missing_backend(trace: TracebackType, missing: str) -> bool:
++    """Recognize a lookup by Triton's registry, excluding exceptions in a loaded plugin."""
++    registry = trace.tb_frame
++    request = trace.tb_next
++    if (
++        registry.f_globals.get("__name__") != "triton.backends"
++        or registry.f_code.co_name != "_discover_backends"
++        or request is None
++        or request.tb_frame.f_globals.get("__name__") != "importlib"
++        or request.tb_frame.f_code.co_name != "import_module"
++    ):
++        return False
++    name = request.tb_frame.f_locals.get("name", "")
++    package, _, component = name.rpartition(".")
++    if not package.startswith("triton.backends.") or component not in {"compiler", "driver"}:
++        return False
++    # Missing a parent package also prevents import. Once control reaches an
++    # initializer or a custom finder, even an identical error name is ambiguous.
++    tail = request.tb_next
++    while tail is not None:
++        if tail.tb_frame.f_globals.get("__name__") not in {"importlib._bootstrap", "_frozen_importlib"}:
++            return False
++        tail = tail.tb_next
++    return missing in {name, package}
++
++
++def _triton_import_failed(error: ImportError) -> bool:
++    if not error.name or not (error.name == "triton" or error.name.startswith("triton.")):
++        return False
++    trace = error.__traceback__
++    while trace is not None and trace.tb_next is not None:
++        if isinstance(error, ModuleNotFoundError) and _missing_backend(trace, error.name):
++            return True
++        trace = trace.tb_next
++    if trace is None or trace.tb_lasti < 0:
++        return False
++    frame = trace.tb_frame
++    module = frame.f_globals.get("__name__", "")
++    if module != "triton" and not module.startswith("triton."):
++        return False
++    # An explicit raise in initialization is not a missing import. A circular
++    # import identifies a partially initialized module in the diagnostic.
++    opcode = dis.opname[frame.f_code.co_code[trace.tb_lasti]]
++    if isinstance(error, ModuleNotFoundError):
++        return opcode == "IMPORT_NAME" and error.name != module
++    return (
++        opcode == "IMPORT_FROM"
++        and str(error).startswith("cannot import name '")
++        and f"' from '{error.name}'" in str(error)
++    )
++
++
++def _unavailable_extension(error: ImportError) -> bool:
++    # The loader records the requested extension even if a missing DT_NEEDED
++    # library appears in the diagnostic. Ambiguous mapping and I/O errors propagate.
++    if not error.path:
++        return False
++    path = Path(error.path)
++    if path.parent.parts[-2:] != ("triton", "_C") or not path.name.startswith("libtriton.") or path.suffix != ".so":
++        return False
++    message = str(error)
++    if message == "dynamic module does not define module export function (PyInit_libtriton)":
++        return True
++    if message.endswith(": cannot open shared object file: No such file or directory"):
++        return True
++    prefix = f"{path}: "
++    return message.startswith(prefix) and message.removeprefix(prefix).startswith(
++        (
++            "file too short",
++            "invalid ELF header",
++            "wrong ELF class:",
++            "ELF file data encoding not ",
++            "only ET_DYN and ET_EXEC can be loaded",
++            "object file has no dynamic section",
++            "undefined symbol:",
++        )
++    )
++
++
++def _missing_triton_component(error: ImportError | AttributeError) -> bool:
++    if isinstance(error, AttributeError):
++        return error.name in _TRITON_API.get(getattr(error.obj, "__name__", ""), set())
++    # CPython can report only the extension basename for a dlopen failure.
++    if error.name in {"libtriton", "triton._C.libtriton"} and _unavailable_extension(error):
++        return True
++    trace = error.__traceback__
++    while trace is not None:
++        module = trace.tb_frame.f_globals.get("__name__", "")
++        if module == "triton" or module.startswith("triton."):
++            return _triton_import_failed(error)
++        trace = trace.tb_next
++    if isinstance(error, ModuleNotFoundError):
++        return error.name in _TRITON_COMPONENTS
++    return any(
++        str(error).startswith(f"cannot import name '{name}' from '{error.name}'")
++        for name in _TRITON_API.get(error.name or "", set())
++    )
++
++
++@cache
++def _volume_cuda_module(device: torch.device) -> ModuleType | None:
++    if sys.platform != "linux" or torch.version.cuda is None or torch.cuda.get_device_capability(device) < (8, 0):
++        return None
++    caller = sys.exception()
++    try:
++        module = import_module("._brightness_contrast_cuda", __package__)
++    except (ImportError, AttributeError) as error:
++        if error.__cause__ is not None or (error.__context__ is not None and error.__context__ is not caller):
++            raise
++        if _missing_triton_component(error):
++            return None
++        raise
++    return module if callable(getattr(module.triton, "cdiv", None)) else None
++
++
++def _can_launch_volume(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> bool:
++    """Raw pointers cannot honor tensor overrides, lazy signs or intercepted operations."""
++    tensors = (values, brightness, contrast)
++    return (
++        all(type(tensor) is torch.Tensor and not tensor.is_neg() for tensor in tensors)
++        and not torch.compiler.is_compiling()
++        and _is_tracing is not None
++        and not _is_tracing()
++        and not torch.overrides.has_torch_function(tensors)
++        and is_in_torch_dispatch_mode is not None
++        and not is_in_torch_dispatch_mode()
++        and _are_functorch_transforms_active is not None
++        and not _are_functorch_transforms_active()
++    )
++
++
++def _apply_volume(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
++    if (
++        values.dtype == torch.float16
++        and values.is_cuda
++        and values.is_contiguous()
++        and brightness.is_contiguous()
++        and contrast.is_contiguous()
++        and _can_launch_volume(values, brightness, contrast)
++        and (module := _volume_cuda_module(values.device)) is not None
++        and (result := module.apply_volume(values, brightness, contrast)) is not None
++    ):
++        return result
++    return _apply_volume_portable(values, brightness, contrast)
++
++
++def _volume_tiles(shape: torch.Size, capacity: int) -> Iterator[tuple[slice, ...]]:
++    """Fit whole planes first, splitting the spatial axes only for oversized planes."""
++    steps = [1] * len(shape)
++    for axis in (4, 3, 1, 2, 0):
++        steps[axis] = min(shape[axis], capacity)
++        capacity //= steps[axis]
++    starts = [range(0, size, step) for size, step in zip(shape, steps, strict=True)]
++    for origin in product(*starts):
++        yield tuple(slice(start, start + step) for start, step in zip(origin, steps, strict=True))
++
++
++def _copy_volume_tile(scratch: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
++    # CPU half-to-float copy_ can read the physical sign of a negative view.
++    return scratch[: source.numel()].view_as(source).copy_(source.resolve_neg())
++
++
++def _volume_means(values: torch.Tensor, scratch: torch.Tensor | None = None) -> torch.Tensor:
++    """Compute float32 luminance per (volume, slice) without merging depth into channels."""
++    if values.dtype == torch.float32:
++        planes = values.mean(dim=(-2, -1))
++    else:
++        # A CPU mean(dtype=float32) can implicitly widen the entire half batch.
++        if scratch is None:
++            scratch = _volume_scratch(values)
++        pixels = values.size(-2) * values.size(-1)
++        # Small late tiles can disappear in a long FP32 sum. Only widen the B*C*D totals
++        # when a spatial plane spans multiple tiles. The tile and final means stay FP32.
++        accumulator = torch.float64 if pixels > scratch.numel() else torch.float32
++        planes = torch.zeros(values.shape[:3], dtype=accumulator, device=values.device)
++        for index in _volume_tiles(values.shape, scratch.numel()):
++            source = values[index]
++            tile = _copy_volume_tile(scratch, source)
++            planes[index[:3]].add_(tile.sum(dim=(-2, -1)))
++        planes = planes.div_(pixels).float()
++    if values.size(1) != _RGB_CHANNELS:
++        return planes.mean(dim=1)
++    red, green, blue = planes.unbind(dim=1)
++    return red.mul(_GRAY_WEIGHTS[0]).add_(green, alpha=_GRAY_WEIGHTS[1]).add_(blue, alpha=_GRAY_WEIGHTS[2])
++
++
++def _volume_scratch(values: torch.Tensor) -> torch.Tensor:
++    # At most 4 MiB, or half the volume batch in float32, rounded up.
++    capacity = min(1 << 20, (values.numel() + 1) // 2)
++    if values.is_neg():
++        # Leave room within the same byte budget to materialize one signed half tile.
++        capacity = max(1, capacity // 2)
++    return torch.empty(capacity, device=values.device, dtype=torch.float32)
++
++
++def _apply_volume_portable(values: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
++    """Reuse owned float32 storage for both clamps and round only on output."""
++    scratch = _volume_scratch(values) if values.dtype == torch.float16 else None
++    # Resolve a lazy sign in the owned destination instead of letting individual operations copy the batch.
++    owns_values = scratch is None and values.is_neg()
++    if owns_values:
++        values = values.clone()
++    offset = _volume_means(values, scratch).mul_(1 - contrast[:, None])[:, None, :, None, None]
++    contrast = contrast[:, None, None, None, None]
++    brightness = brightness[:, None, None, None, None]
++    if scratch is None:
++        result = values.mul_(contrast) if owns_values else values * contrast
++        return result.add_(offset).clamp_(0, 1).mul_(brightness).clamp_(0, 1)
++
++    result = torch.empty_like(values)
++    for index in _volume_tiles(values.shape, scratch.numel()):
++        rows, _, depth, _, _ = index
++        source = values[index]
++        tile = _copy_volume_tile(scratch, source)
++        tile.mul_(contrast[rows]).add_(offset[rows, :, depth]).clamp_(0, 1)
++        result[index].copy_(tile.mul_(brightness[rows]).clamp_(0, 1))
++    return result
+ 
+ 
+ def _sample_means(values: torch.Tensor) -> torch.Tensor:
+     """Return each sample's mean luminance in the input's value scale as a float32 tensor of shape (B,)."""
+     channel_means = _channel_means(values)
+     if values.ndim == _IMAGE_RANK and values.size(1) == _RGB_CHANNELS:
+-        weights = torch.tensor(_GRAY_WEIGHTS, dtype=torch.float32, device=values.device)
++        if values.is_cuda:
++            # A host tensor literal would synchronize the current CUDA stream.
++            weights = channel_means.new_empty(_RGB_CHANNELS)
++            for index, weight in enumerate(_GRAY_WEIGHTS):
++                weights[index].fill_(weight)
++        else:
++            weights = torch.tensor(_GRAY_WEIGHTS, dtype=torch.float32, device=values.device)
+         return (channel_means * weights).sum(dim=1)
+     return channel_means.mean(dim=1)
+ 
+@@ -159,7 +573,7 @@ def _channel_means(values: torch.Tensor) -> torch.Tensor:
+ 
+ 
+ def _can_use_cuda(values: torch.Tensor) -> bool:
+-    return values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous()
++    return values.is_cuda and 0 < len(values) <= _MAX_CUDA_BATCH_SIZE and values.is_contiguous() and not values.is_neg()
+ 
+ 
+ @cache
+diff --git a/albumentations/batch/cutmix.py b/albumentations/batch/cutmix.py
+index 034c0fc01d4ac5a3edc00e5031ea1efd99184d8f..41baaeaab0f57efcc351499151396e941bcd1683 100644
+--- a/albumentations/batch/cutmix.py
++++ b/albumentations/batch/cutmix.py
+@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING
+ 
+ import torch
+ 
+-from .mixup import MixingMode, MixUpPlan, sample_mixup
++from ._sampling import _cuda_sampling, _is_cuda_generator
++from .mixup import MixingMode, MixUpPlan, _sample_mixup_unlocked, _validate_mixing
+ 
+ if TYPE_CHECKING:
+     from types import ModuleType
+@@ -43,6 +44,17 @@ class CutMixPlan(MixUpPlan):
+     boxes: torch.Tensor
+ 
+ 
++def _draw_cutmix(
++    batch_size: int, alpha: float, device: torch.device, generator: torch.Generator, mode: MixingMode
++) -> tuple[MixUpPlan, torch.Tensor]:
++    plan = _sample_mixup_unlocked(batch_size, alpha, device, generator, mode)
++    centers = torch.rand((1 if mode == "batch" else batch_size, 2), generator=generator, device=device)
++    return plan, centers
++
++
++_draw_cuda_cutmix = _cuda_sampling(_draw_cutmix)
++
++
+ def sample_cutmix(
+     *,
+     batch_size: int,
+@@ -85,9 +97,10 @@ def sample_cutmix(
+     """
+     if height < 1 or width < 1:
+         raise ValueError("CutMix requires a positive image height and width.")
+-    plan = sample_mixup(batch_size=batch_size, alpha=alpha, device=device, generator=generator, mode=mode)
++    _validate_mixing(batch_size, alpha, mode)
++    draw = _draw_cuda_cutmix if _is_cuda_generator(generator) else _draw_cutmix
++    plan, centers = draw(batch_size, alpha, device, generator, mode)
+     side = (1 - plan.lambdas).sqrt()
+-    centers = torch.rand((1 if mode == "batch" else batch_size, 2), generator=generator, device=device)
+     centers = centers.expand(batch_size, 2)
+     extent = torch.tensor([height, width], dtype=torch.float32, device=device)
+     half = (side.unsqueeze(1) * extent / 2).floor()
+diff --git a/albumentations/batch/d4.py b/albumentations/batch/d4.py
+index b47f0b1d25fcd482bf5d0786a98e675cb0e9b0f7..e4be03ed79308dd18b763a4c7be3e9930ae7105a 100644
+--- a/albumentations/batch/d4.py
++++ b/albumentations/batch/d4.py
+@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Literal, get_args
+ 
+ import torch
+ 
++from ._sampling import _sample_uniform
++
+ if TYPE_CHECKING:
+     from collections.abc import Callable, Sequence
+     from types import ModuleType
+@@ -80,7 +82,7 @@ def sample_d4(
+     if not 0 <= p <= 1:
+         raise ValueError("D4 requires 0 <= p <= 1.")
+     choices = torch.tensor([D4_ELEMENTS.index(element) for element in elements], device=device)
+-    draws = torch.rand((2, batch_size), generator=generator, device=device, dtype=torch.float32)
++    draws = _sample_uniform((2, batch_size), device, generator)
+     picked = choices[(draws[0] * len(choices)).long().clamp_max(len(choices) - 1)]
+     return D4Plan(torch.where(draws[1] < p, picked, torch.zeros_like(picked)))
+ 
+diff --git a/albumentations/batch/erasing.py b/albumentations/batch/erasing.py
+index 8739b54e3f27d06f20beffa383bc12c3cab525e3..6a5f026367702be8c91c9728e1289fcf1d16d60e 100644
+--- a/albumentations/batch/erasing.py
++++ b/albumentations/batch/erasing.py
+@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
+ 
+ import torch
+ 
++from ._sampling import _sample_uniform
++
+ if TYPE_CHECKING:
+     from types import ModuleType
+ 
+@@ -97,7 +99,7 @@ def sample_erasing(
+             "Erasing requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale and ratio "
+             f"bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
+         )
+-    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
++    draws = _sample_uniform((5, batch_size), device, generator)
+     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
+     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
+     box_height = (area / aspect).sqrt().round().clamp(1, height)
+@@ -166,7 +168,7 @@ def sample_coarse_dropout(
+             "sizes, and 0 <= p <= 1."
+         )
+     max_holes = num_holes[1]
+-    draws = torch.rand((6, batch_size, max_holes), generator=generator, device=device, dtype=torch.float32)
++    draws = _sample_uniform((6, batch_size, max_holes), device, generator)
+     counts = (draws[0, :, 0] * (num_holes[1] - num_holes[0] + 1)).floor().clamp_max(num_holes[1] - num_holes[0])
+     counts = counts + num_holes[0]
+     box_height = (height * (hole_height[0] + (hole_height[1] - hole_height[0]) * draws[1])).round().clamp(1, height)
+diff --git a/albumentations/batch/flip.py b/albumentations/batch/flip.py
+index e6926fc62dcac6291c72c47342618629d2cec2ac..5d9eb2859bf19207b94ddeb97a62f7b8dffb0cea 100644
+--- a/albumentations/batch/flip.py
++++ b/albumentations/batch/flip.py
+@@ -10,6 +10,7 @@ import torch
+ from albucore.tensor_bridge import tensor_to_numpy_storage
+ 
+ from ._flip_cuda import try_flip
++from ._sampling import _cuda_sampling
+ 
+ FlipDirection = Literal["horizontal", "vertical"]
+ _FLIP_DTYPES = {
+@@ -72,14 +73,23 @@ def sample_flip(
+         raise ValueError("Flip requires a nonnegative batch size and a probability between zero and one.")
+     if not isinstance(generator, torch.Generator):
+         raise TypeError("Flip sampling requires an explicit torch.Generator.")
+-    target = torch.device(device)
+-    if target.type not in {"cpu", "cuda"} or generator.device.type != target.type:
++    source = generator.device
++    target = device if isinstance(device, torch.device) else torch.device(device)
++    if target.type not in {"cpu", "cuda"} or source.type != target.type:
+         raise ValueError("Flip requires a generator on the batch's CPU or CUDA device.")
+     if target.type == "cuda":
+-        index = _cuda_index(generator.device)
++        index = _cuda_index(source)
+         if _cuda_index(target) != index or (isinstance(device, str) and ":" in device and device != f"cuda:{index}"):
+             raise ValueError("Flip generator and batch must use the same CUDA device.")
+-    return FlipPlan(direction, torch.rand(batch_size, device=target, generator=generator) < p)
++        draws = _draw_cuda_flip(batch_size, target, generator)
++    else:
++        draws = torch.rand(batch_size, device=target, generator=generator)
++    return FlipPlan(direction, draws < p)
++
++
++@_cuda_sampling
++def _draw_cuda_flip(batch_size: int, device: torch.device, generator: torch.Generator) -> torch.Tensor:
++    return torch.rand(batch_size, device=device, generator=generator)
+ 
+ 
+ def apply_flip_(values: torch.Tensor, plan: FlipPlan) -> torch.Tensor:
+diff --git a/albumentations/batch/gain_bias.py b/albumentations/batch/gain_bias.py
+index 24fbb659da2b245637a872879a0bad846a96e9ea..ff3f34d12d2c8ee15bd659df7dd19ff1a852eccc 100644
+--- a/albumentations/batch/gain_bias.py
++++ b/albumentations/batch/gain_bias.py
+@@ -8,7 +8,7 @@ from dataclasses import dataclass
+ import torch
+ from torch.autograd.forward_ad import unpack_dual
+ 
+-from ._sampling import _CUDA_SAMPLE_LOCK
++from ._sampling import _cuda_sampling
+ 
+ _Bounds = tuple[float, float] | list[float]
+ _IMAGE_RANK = 4
+@@ -124,12 +124,23 @@ def _sample(
+     if target.type == "cpu":
+         return _draw_controls(shape, target, generator, p, ranges, shift=shift)
+ 
++    return _sample_cuda_controls(shape, target, generator, p, ranges, shift)
++
++
++@_cuda_sampling
++def _sample_cuda_controls(
++    shape: tuple[int, ...],
++    target: torch.device,
++    generator: torch.Generator,
++    p: float,
++    ranges: tuple[tuple[float, float], ...],
++    shift: bool,
++) -> torch.Tensor:
+     # A graphsafe alias may share the default generator's state. Keep that link intact on failure.
+-    with _CUDA_SAMPLE_LOCK:
+-        private = generator.clone_state()
+-        controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
+-        generator.graphsafe_set_state(private)
+-        return controls
++    private = generator.clone_state()
++    controls = _draw_controls(shape, target, private, p, ranges, shift=shift)
++    generator.graphsafe_set_state(private)
++    return controls
+ 
+ 
+ def _draw_controls(
+@@ -173,7 +184,7 @@ def sample_rgb_shift(
+         generator (torch.Generator): Generator for offsets and selection. Default generators, including the
+             one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
+             the generator advances independently of other handles that shared its state.
+-            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
++            Coordinate other uses of the generator outside the batch samplers.
+         r_shift_range (_Bounds): Ordered red bounds as a tuple or list. Use normalized units in [-1, 1]
+             unless either magnitude exceeds 1. Then both endpoints use pixel units in [-255, 255].
+         g_shift_range (_Bounds): Green bounds follow the same rule. Each pair defaults to (-20, 20).
+@@ -183,6 +194,9 @@ def sample_rgb_shift(
+     Returns:
+         RGBShiftPlan: Normalized float32 offsets of shape (B, 3), zero for skipped rows.
+ 
++    Raises:
++        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
++
+     Examples:
+         >>> import torch
+         >>> from albumentations.batch import sample_rgb_shift
+@@ -216,7 +230,7 @@ def sample_multiplicative_noise(
+         generator (torch.Generator): Generator for gains and selection. Default generators, including the
+             one returned by torch.manual_seed, are rejected. After successful CUDA sampling with p > 0,
+             the generator advances independently of other handles that shared its state.
+-            Serialize any other use of this generator outside the RGB shift, gain and gamma samplers.
++            Coordinate other uses of the generator outside the batch samplers.
+         multiplier_range (_Bounds): Tuple or list of ordered, finite nonnegative bounds within float32
+             range. Defaults to (0.9, 1.1).
+         per_channel (bool): Draw a factor per channel if True, otherwise one per image. Defaults to False.
+@@ -225,6 +239,9 @@ def sample_multiplicative_noise(
+     Returns:
+         MultiplicativeNoisePlan: Float32 gains of shape (B,) or (B, C). Skipped rows contain ones.
+ 
++    Raises:
++        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
++
+     Examples:
+         >>> import torch
+         >>> from albumentations.batch import sample_multiplicative_noise
+diff --git a/albumentations/batch/gamma.py b/albumentations/batch/gamma.py
+index 1b7389c81fd1a00628ec5052d879909326a974a8..bb98e5faee442803886769dd13b9b97206ad684e 100644
+--- a/albumentations/batch/gamma.py
++++ b/albumentations/batch/gamma.py
+@@ -13,7 +13,7 @@ from albucore.tensor_bridge import numpy_to_tensor_storage, tensor_to_numpy_stor
+ from torch.autograd import forward_ad
+ from torch.utils.dlpack import from_dlpack
+ 
+-from ._sampling import _CUDA_SAMPLE_LOCK
++from ._sampling import _cuda_sampling
+ 
+ if TYPE_CHECKING:
+     from types import ModuleType
+@@ -126,6 +126,7 @@ def _mask_exponents(
+     exponents.masked_fill_(draws >= threshold, 1)
+ 
+ 
++@_cuda_sampling
+ def _sample_cuda_draws(
+     exponents: torch.Tensor,
+     low: float,
+@@ -134,11 +135,10 @@ def _sample_cuda_draws(
+     generator: torch.Generator,
+ ) -> torch.Tensor | None:
+     # Serialize CUDA state cloning/rebind and draws so concurrent callers sharing a handle cannot roll back RNG.
+-    with _CUDA_SAMPLE_LOCK:
+-        generator.graphsafe_set_state(generator.clone_state())
+-        exponents.uniform_(low, high, generator=generator)
+-        if probability < 1:
+-            return torch.rand(exponents.size(0), device=exponents.device, dtype=torch.float32, generator=generator)
++    generator.graphsafe_set_state(generator.clone_state())
++    exponents.uniform_(low, high, generator=generator)
++    if probability < 1:
++        return torch.rand(exponents.size(0), device=exponents.device, dtype=torch.float32, generator=generator)
+     return None
+ 
+ 
+@@ -160,6 +160,8 @@ def sample_gamma(
+             including the one returned by torch.manual_seed, are rejected. Before drawing on CUDA, the
+             supplied generator takes a private copy of its current state. Other generators that shared
+             the state stop following it. Validation errors and p=0 leave these links intact.
++            If CUDA sampling fails after a draw, that draw remains consumed.
++            Coordinate other uses of the generator outside the batch samplers.
+         gamma_range (tuple[float, float]): Ordered bounds in the same units as RandomGamma. Divide by 100 for
+             the uniform exponent range. Both must be real scalars without gradients, at least 1
+             and within float32 range. Defaults to (80, 120).
+@@ -172,6 +174,7 @@ def sample_gamma(
+     Raises:
+         ValueError: If the batch size, range, probability or generator device is invalid or the generator is global.
+         TypeError: If the generator is missing or has the wrong type.
++        RuntimeError: If a callback reenters CUDA batch sampling on the same thread, even with another generator.
+ 
+     Examples:
+         >>> import torch
+diff --git a/albumentations/batch/mixup.py b/albumentations/batch/mixup.py
+index e8e942db8a7c32a98ab780bcf7118b548a7c194e..d7fc6ff340630811f9e7cbb9e736c97bb970e0b0 100644
+--- a/albumentations/batch/mixup.py
++++ b/albumentations/batch/mixup.py
+@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING, Final, Literal
+ 
+ import torch
+ 
++from ._sampling import _cuda_sampling, _is_cuda_generator
++
+ if TYPE_CHECKING:
+     from collections.abc import Callable
+     from types import ModuleType
+@@ -81,8 +83,20 @@ def sample_mixup(
+         ValueError: If the batch size is nonpositive, alpha is invalid, or the mode is unsupported.
+ 
+     """
++    _validate_mixing(batch_size, alpha, mode)
++    draw = _sample_cuda_mixup if _is_cuda_generator(generator) else _sample_mixup_unlocked
++    return draw(batch_size, alpha, device, generator, mode)
++
++
++def _validate_mixing(batch_size: int, alpha: float, mode: MixingMode) -> None:
+     if batch_size < 1 or not math.isfinite(alpha) or alpha <= 0 or mode not in {"pair", "element", "batch"}:
+         raise ValueError("Mixing requires a positive batch size, finite positive alpha, and a supported mode.")
++
++
++def _sample_mixup_unlocked(
++    batch_size: int, alpha: float, device: torch.device, generator: torch.Generator, mode: MixingMode
++) -> MixUpPlan:
++    """Draw donors and weights inside the caller's single MixUp or CutMix sampling section."""
+     permutation = _permutation(batch_size, device, generator, mode)
+     if batch_size == 1:
+         return MixUpPlan(permutation, torch.ones(1, dtype=torch.float32, device=device))
+@@ -94,6 +108,9 @@ def sample_mixup(
+     return MixUpPlan(permutation, lambdas)
+ 
+ 
++_sample_cuda_mixup = _cuda_sampling(_sample_mixup_unlocked)
++
++
+ @torch.no_grad()
+ def apply_mixup(values: torch.Tensor, plan: MixUpPlan, *, flip_donor: bool = False) -> torch.Tensor:
+     """Interpolate each sample with its donor along the batch axis.
+diff --git a/albumentations/batch/random_resized_crop.py b/albumentations/batch/random_resized_crop.py
+index d0358b0bbd8f65885601bd5ed8ca9b570c5fb6ea..50b0721c0b4b01bc66687c432930114123aac1a1 100644
+--- a/albumentations/batch/random_resized_crop.py
++++ b/albumentations/batch/random_resized_crop.py
+@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
+ 
+ import torch
+ 
++from ._sampling import _sample_uniform
++
+ if TYPE_CHECKING:
+     from types import ModuleType
+ 
+@@ -82,7 +84,7 @@ def sample_random_resized_crop(
+             "Random resized crop requires scale_min <= scale_max <= 1, ratio_min <= ratio_max, 0 <= p <= 1, and scale "
+             f"and ratio bounds between {_TINY:.3g} and {1 / _TINY:.3g}."
+         )
+-    draws = torch.rand((5, batch_size), generator=generator, device=device, dtype=torch.float32)
++    draws = _sample_uniform((5, batch_size), device, generator)
+     area = height * width * (scale[0] + (scale[1] - scale[0]) * draws[0])
+     aspect = torch.exp(math.log(ratio[0]) + (math.log(ratio[1]) - math.log(ratio[0])) * draws[1])
+     box_height = (area / aspect).sqrt().round().clamp(1, height)
+diff --git a/tests/helpers/tensor_memory.py b/tests/helpers/tensor_memory.py
+index d2b27ff323c1434006ffe54ef85df04a85fb02a5..e63ba937ef89b508c0d634489385b01f7a8b9f6f 100644
+--- a/tests/helpers/tensor_memory.py
++++ b/tests/helpers/tensor_memory.py
+@@ -1,11 +1,15 @@
+-"""CPU tensor allocator measurements, excluding inputs created before profiling."""
++"""Tensor allocator measurements, excluding inputs created before profiling."""
+ 
+ from __future__ import annotations
+ 
+ import json
+-from typing import TYPE_CHECKING, TypeVar
++from typing import TYPE_CHECKING, Any, TypeVar
++from unittest.mock import patch
+ 
+ import torch
++from torch.multiprocessing.reductions import StorageWeakRef
++from torch.utils._python_dispatch import TorchDispatchMode
++from torch.utils._pytree import tree_leaves
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Callable
+@@ -30,3 +34,98 @@ def measure_peak_tensor_bytes(operation: Callable[[], _Result], path: Path) -> t
+         live += int(event["args"]["Bytes"])
+         peak = max(peak, live)
+     return result, peak
++
++
++class _StorageTrace(TorchDispatchMode):
++    """Observe CUDA storage, including ephemeral casts that fit under an aggregate peak."""
++
++    def __init__(self, inputs: tuple[torch.Tensor, ...]) -> None:
++        super().__init__()
++        self.inputs = {value.untyped_storage().data_ptr() for value in inputs}
++        self.live: dict[int, tuple[StorageWeakRef, int]] = {}
++        self.events: list[tuple[int, int]] = []
++
++    def release(self) -> None:
++        for address, (ref, slot) in list(self.live.items()):
++            if ref.expired():
++                self.events.append((slot, 0))
++                del self.live[address]
++
++    def __torch_dispatch__(
++        self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None
++    ) -> Any:
++        self.release()
++        result = func(*args, **(kwargs or {}))
++        for value in tree_leaves(result):
++            if isinstance(value, torch.Tensor) and value.is_cuda:
++                storage = value.untyped_storage()
++                address = storage.data_ptr()
++                if address and address not in self.inputs and address not in self.live:
++                    slot = len(self.events)
++                    self.live[address] = (StorageWeakRef(storage), slot)
++                    self.events.append((slot, storage.nbytes()))
++        return result
++
++
++def volume_cuda_allocations(
++    operation: Callable[[], torch.Tensor],
++    inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
++    *,
++    owner: Any,
++    method: str,
++    native: bool,
++) -> list[tuple[int, int]]:
++    """Trace the selected implementation after dispatch so tracing cannot disable native kernels."""
++    trace = _StorageTrace(inputs)
++    selected = getattr(owner, method)
++
++    def capture(*args: Any, **kwargs: Any) -> torch.Tensor:
++        with trace:
++            return selected(*args, **kwargs)
++
++    with patch.object(owner, method, capture):
++        result = operation()
++    trace.release()
++    assert set(trace.live) == {result.untyped_storage().data_ptr()}
++    values = inputs[0]
++    sizes = [size for _, size in trace.events if size]
++    assert result.nbytes == values.nbytes and values.nbytes in sizes
++    batch, channels, depth = values.shape[:3]
++    if values.dtype == torch.float16:
++        assert max(sizes) < 4 * values.numel(), "widened the entire half batch"
++    capacity = min(1048576, (values.numel() + 1) // 2)
++    limit = values.nbytes + 65536 + 128 * batch * channels * depth + (0 if native else 4 * capacity)
++    live: dict[int, int] = {}
++    for slot, size in trace.events:
++        if size:
++            live[slot] = size
++            assert sum(live.values()) <= limit, "workspace peak"
++        else:
++            del live[slot]
++    assert list(live.values()) == [values.nbytes]
++    if native:
++        assert 64 * batch * channels * depth in sizes and 4 * batch * depth in sizes
++    elif values.dtype == torch.float16:
++        scratch = 4 * (capacity // 2 if values.is_neg() else capacity)
++        assert scratch in sizes
++        if values.is_neg():
++            # These fixtures fit whole channels and planes. Signed copies can only overlap one tile.
++            slice_size = values[0, :, 0].nbytes
++            assert min(scratch // 2 // slice_size, depth) * slice_size in sizes
++    else:
++        assert sizes.count(values.nbytes) == 1
++    del result
++    assert all(ref.expired() for ref, _ in trace.live.values())
++    return trace.events
++
++
++def replay_cuda_allocations(events: list[tuple[int, int]], device: torch.device) -> torch.Tensor:
++    """Reproduce the recorded allocation order and release points for allocator rounding."""
++    live: dict[int, torch.Tensor] = {}
++    for slot, size in events:
++        if size:
++            live[slot] = torch.empty(size, dtype=torch.uint8, device=device)
++        else:
++            del live[slot]
++    (destination,) = live.values()
++    return destination
+diff --git a/tests/test_batch_brightness_contrast.py b/tests/test_batch_brightness_contrast.py
+index fa62cfad6d8116c9e1e923aff4b303da90d07c11..221a4f04b2831a34d9c3710416c30d70ad0a4660 100644
+--- a/tests/test_batch_brightness_contrast.py
++++ b/tests/test_batch_brightness_contrast.py
+@@ -2,21 +2,37 @@
+ 
+ from __future__ import annotations
+ 
++import errno
++import gc
++import json
++import subprocess
+ import sys
++import weakref
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import nullcontext
++from dataclasses import fields
++from functools import lru_cache
++from pathlib import Path
++from threading import Event
+ from typing import Any
+-from unittest.mock import patch
++from unittest.mock import Mock, patch
+ 
+ import numpy as np
+ import pytest
+ import torch
++from torch.autograd import forward_ad
+ 
++import albumentations as A
++from albumentations import batch
+ from albumentations.augmentations.pixel import _functional_torchvision as torchvision_functional
+ from albumentations.batch import (
+     BrightnessContrastPlan,
++    _sampling,
+     apply_brightness_contrast,
+     brightness_contrast,
+     sample_brightness_contrast,
+ )
++from tests.helpers.tensor_memory import measure_peak_tensor_bytes, replay_cuda_allocations, volume_cuda_allocations
+ 
+ CPU = torch.device("cpu")
+ 
+@@ -143,7 +159,7 @@ def test_sampling_rejects_invalid_arguments(arguments: dict[str, Any]) -> None:
+         torch.zeros(2, 3, 4, 4, dtype=torch.float64),
+         torch.zeros(2, 4),
+         torch.zeros(3, 3, 4, 4),
+-        torch.zeros(2, 1, 3, 4, 4),
++        torch.zeros(2, 1, 3, 4, 4, 4),
+     ],
+ )
+ def test_apply_rejects_unsupported_inputs(values: torch.Tensor) -> None:
+@@ -238,3 +254,1446 @@ def test_cuda_channel_means_match_torch(dtype: torch.dtype, shape: tuple[int, ..
+     cuda = pytest.importorskip("albumentations.batch._brightness_contrast_cuda")
+     expected = values.mean(dim=(-2, -1), dtype=torch.float32).reshape(shape[0], -1)
+     torch.testing.assert_close(cuda.channel_means(values), expected, atol=1e-4, rtol=1e-5)
++
++
++_DEVICES = [
++    CPU,
++    pytest.param(torch.device("cuda:0"), marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")),
++]
++_FLOATS = [torch.float16, torch.float32]
++
++
++def _volume_plan(device: torch.device, brightness: list[float], contrast: list[float]) -> BrightnessContrastPlan:
++    return BrightnessContrastPlan(
++        torch.tensor(brightness, device=device, dtype=torch.float32),
++        torch.tensor(contrast, device=device, dtype=torch.float32),
++    )
++
++
++def _tolerance(dtype: torch.dtype) -> float:
++    return 2**-10 if dtype == torch.float16 else 1e-5
++
++
++def _compose_reference(values: torch.Tensor, plan: BrightnessContrastPlan) -> torch.Tensor:
++    """Run one independent CPU transform per volume on the actual stored intensities."""
++    volumes = []
++    for volume, brightness, contrast in zip(
++        values.cpu().float(),
++        plan.brightness.tolist(),
++        plan.contrast.tolist(),
++        strict=True,
++    ):
++        transform = A.Compose(
++            [
++                A.RandomBrightnessContrast(
++                    brightness_range=(brightness - 1, brightness - 1),
++                    contrast_range=(contrast - 1, contrast - 1),
++                    p=1,
++                ),
++            ],
++            strict=True,
++            telemetry=False,
++        )
++        slices = volume.permute(1, 2, 3, 0).contiguous().numpy()
++        expected = transform(volumes=slices[None])["volumes"][0]
++        if slices.shape[-1] in (1, 3):
++            images = np.stack([transform(image=image)["image"] for image in slices])
++            np.testing.assert_allclose(expected, images, atol=1e-5, rtol=0)
++        volumes.append(torch.from_numpy(expected).permute(3, 0, 1, 2))
++    return torch.stack(volumes).to(values)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++def test_volume_slice_means_and_both_clips(device: torch.device, dtype: torch.dtype) -> None:
++    values = torch.tensor([[0.2, 0.2, 0.8, 0.8], [0, 1, 0.25, 0.75], [0.25, 0.75, 0, 1]], device=device, dtype=dtype)
++    values = values.view(3, 1, 2, 1, 2)
++    plan = _volume_plan(device, [1.0, 0.5, 2.0], [0.0, 2.0, 1.0])
++    result = apply_brightness_contrast(values, plan)
++    expected = values.new_tensor([[0.2, 0.2, 0.8, 0.8], [0, 0.5, 0, 0.5], [0.5, 1, 0, 1]]).view_as(values)
++    assert torch.equal(result, expected)
++    torch.testing.assert_close(result, _compose_reference(values, plan), atol=_tolerance(dtype), rtol=0)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("channels", [3, 5])
++def test_volume_channel_weights(device: torch.device, channels: int) -> None:
++    values = torch.eye(channels, device=device).view(1, channels, channels, 1, 1)
++    expected = values.new_tensor([0.299, 0.587, 0.114] if channels == 3 else [0.2] * channels)
++    result = apply_brightness_contrast(values, _volume_plan(device, [1.0], [0.0]))
++    torch.testing.assert_close(result, expected.view(1, 1, channels, 1, 1).expand_as(values), rtol=0, atol=1e-6)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.parametrize(
++    "shape", [(2, 1, 3, 4, 4), (2, 3, 5, 7, 11), (2, 2, 1, 1, 1), (2, 4, 1, 7, 3), (2, 5, 1, 2, 3), (2, 17, 2, 3, 5)]
++)
++def test_volume_matches_compose(device: torch.device, dtype: torch.dtype, shape: tuple[int, ...]) -> None:
++    values = torch.rand(shape, generator=torch.Generator().manual_seed(137)).to(device, dtype)
++    plan = _volume_plan(device, [0.75, 1.5], [1.25, 0.5])
++    result = apply_brightness_contrast(values, plan)
++    expected = _compose_reference(values, plan)
++    tolerance = _tolerance(dtype)
++    torch.testing.assert_close(result, expected, atol=tolerance, rtol=0)
++    assert bool(((result >= 0) & (result <= 1)).all())
++    axes = (1, 3, 4)
++    torch.testing.assert_close(result.float().mean(axes), expected.float().mean(axes), atol=tolerance, rtol=0)
++    if shape[2] == 1:
++        images = apply_brightness_contrast(values.squeeze(2), plan)
++        torch.testing.assert_close(result.squeeze(2), images, atol=tolerance, rtol=0)
++    else:
++        reversed_plan = BrightnessContrastPlan(plan.brightness.flip(0), plan.contrast.flip(0))
++        repeated = values.flip(0)[:, :, [1, 0, 1]]
++        actual = apply_brightness_contrast(repeated, reversed_plan)
++        torch.testing.assert_close(actual, expected.flip(0)[:, :, [1, 0, 1]], atol=tolerance, rtol=0)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.parametrize("layout", ["width", "channels_last", "broadcast"])
++def test_volume_strides_and_replay(device: torch.device, dtype: torch.dtype, layout: str) -> None:
++    backing = torch.linspace(0, 1, 2 * 3 * 5 * 7 * 22, device=device).reshape(2, 3, 5, 7, 22).to(dtype)
++    values = backing[..., 1::2]
++    if layout == "channels_last":
++        values = values.contiguous(memory_format=torch.channels_last_3d)
++    elif layout == "broadcast":
++        values = values[:, :1].expand_as(values)
++    plan = _volume_plan(device, [0.75, 1.5], [1.25, 0.5])
++    originals = [tensor.clone() for tensor in (values, backing, plan.brightness, plan.contrast)]
++    result = apply_brightness_contrast(values, plan)
++    expected = _compose_reference(values, plan)
++    torch.testing.assert_close(result, expected, atol=_tolerance(dtype), rtol=0)
++    repeated = apply_brightness_contrast(values, plan)
++    assert torch.equal(result, repeated)
++    result.fill_(0)
++    torch.testing.assert_close(repeated, expected, atol=_tolerance(dtype), rtol=0)
++    for tensor, original in zip((values, backing, plan.brightness, plan.contrast), originals, strict=True):
++        assert torch.equal(tensor, original)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("axis", range(5))
++def test_volume_empty_axes(device: torch.device, axis: int) -> None:
++    shape = [2, 3, 5, 7, 11]
++    shape[axis] = 0
++    values = torch.empty(shape, device=device)
++    plan = _volume_plan(device, [1.0] * shape[0], [1.0] * shape[0])
++    result = apply_brightness_contrast(values, plan)
++    assert result is not values
++    torch.testing.assert_close(result, values)
++
++
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.bfloat16, torch.float64])
++def test_volume_rejects_unsupported_dtype(dtype: torch.dtype) -> None:
++    with pytest.raises(ValueError, match="Brightness and contrast"):
++        apply_brightness_contrast(torch.zeros(2, 3, 4, 5, 6, dtype=dtype), _draw(2))
++
++
++@pytest.mark.parametrize("empty", [False, True])
++@pytest.mark.parametrize("field", ["brightness", "contrast"])
++@pytest.mark.parametrize(
++    "bad",
++    [torch.ones(1), torch.ones(2, 3), torch.ones(2).half(), torch.ones(2, device="meta"), torch.ones(2).to_sparse()],
++)
++def test_volume_validates_both_fields_before_returning(empty: bool, field: str, bad: torch.Tensor) -> None:
++    plan = BrightnessContrastPlan(**({"brightness": torch.ones(2), "contrast": torch.ones(2)} | {field: bad}))
++    with pytest.raises(ValueError, match="Brightness and contrast"):
++        apply_brightness_contrast(torch.empty(2, 1, 3, 4, 0 if empty else 4), plan)
++
++
++def test_volume_rejects_sparse_or_unsupported_device() -> None:
++    for values in (torch.zeros(2, 1, 3, 4, 5).to_sparse(), torch.empty(2, 1, 3, 4, 5, device="meta")):
++        with pytest.raises(ValueError, match="Brightness and contrast"):
++            apply_brightness_contrast(values, _draw(2))
++
++
++def _generator(device: torch.device) -> torch.Generator:
++    return torch.Generator(device=device).manual_seed(137)
++
++
++def _global_states(device: torch.device) -> list[torch.Tensor]:
++    return [torch.get_rng_state()] + ([torch.cuda.get_rng_state(device)] if device.type == "cuda" else [])
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize(
++    "arguments",
++    [
++        {"batch_size": 0},
++        {"batch_size": -1},
++        {"batch_size": True},
++        {"batch_size": 1.5},
++        {"brightness_range": (0.1,)},
++        {"contrast_range": None},
++        {"contrast_range": (0.4, 0.1)},
++        {"brightness_range": (float("nan"), 0.2)},
++        {"contrast_range": (0.0, float("inf"))},
++        {"brightness_range": (-1.1, 0.0)},
++        {"contrast_range": (-1.0, 4e38)},
++        {"brightness_range": (torch.ones(1), 1.0)},
++        {"contrast_range": ("0", "1")},
++        {"p": torch.tensor([0.5])},
++        {"p": np.array([0.5])},
++        {"p": float("nan")},
++        {"p": -0.1},
++        {"p": 1.1},
++        {"generator": None},
++        {"generator": 137},
++        {"device": "meta"},
++    ],
++)
++def test_sampling_rejection_preserves_state(device: torch.device, arguments: dict[str, Any]) -> None:
++    _check_rejection(device, arguments)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++def test_sampling_rejects_device_mismatch(device: torch.device) -> None:
++    _check_rejection(device, {"device": "cpu" if device.type == "cuda" else "cuda:0"})
++
++
++@pytest.mark.parametrize("index", [1, 256])
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++def test_sampling_rejects_wrong_index_before_draw(index: int) -> None:
++    _check_rejection(torch.device("cuda:0"), {"device": f"cuda:{index}"})
++
++
++def _check_rejection(device: torch.device, arguments: dict[str, Any]) -> None:
++    generator, control = _generator(device), _generator(device)
++    states = _global_states(device)
++    kwargs: dict[str, Any] = {"batch_size": 8, "device": device, "generator": generator} | arguments
++    with pytest.raises(TypeError if "generator" in arguments else ValueError, match="Brightness and contrast"):
++        sample_brightness_contrast(**kwargs)
++    assert torch.equal(generator.get_state(), control.get_state())
++    actual = sample_brightness_contrast(batch_size=8, device=device, generator=generator)
++    expected = sample_brightness_contrast(batch_size=8, device=device, generator=control)
++    assert torch.equal(actual.brightness, expected.brightness)
++    assert torch.equal(actual.contrast, expected.contrast)
++    assert torch.equal(
++        torch.rand(8, device=device, generator=generator), torch.rand(8, device=device, generator=control)
++    )
++    assert torch.equal(generator.get_state(), control.get_state())
++    assert all(torch.equal(a, b) for a, b in zip(states, _global_states(device), strict=True))
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("contrast", [(-0.37, 0.45), (-0.37, 0.46), (-0.38, 0.45)])
++def test_sampling_independent_factors_and_rounding(device: torch.device, contrast: tuple[float, float]) -> None:
++    generator, control = _generator(device), _generator(device)
++    brightness = (-0.37, 0.45)
++    for size in (1, 17, 1025):
++        draws = torch.rand((3, size), generator=control, device=device, dtype=torch.float32)
++        plan = sample_brightness_contrast(
++            batch_size=size, device=device, generator=generator, brightness_range=brightness, contrast_range=contrast
++        )
++        for factors, row, (low, high) in zip(
++            (plan.brightness, plan.contrast), draws[:2], (brightness, contrast), strict=True
++        ):
++            expected = (row * (high - low)).add_(1 + low).masked_fill_(draws[2] >= 0.5, 1)
++            assert torch.equal(factors, expected)
++        # Each field must own its storage, including for odd batch sizes.
++        assert plan.brightness.untyped_storage().data_ptr() != plan.contrast.untyped_storage().data_ptr()
++        assert torch.equal(generator.get_state(), control.get_state())
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
++def test_sampling_draw_order_and_depth_replay(device: torch.device, p: float) -> None:
++    generator, control = _generator(device), _generator(device)
++    states = _global_states(device)
++    draws = torch.rand((3, 8), generator=control, device=device, dtype=torch.float32)
++    dtype = torch.get_default_dtype()
++    try:
++        torch.set_default_dtype(torch.float64)
++        plan = sample_brightness_contrast(batch_size=8, device=device, generator=generator, p=p)
++    finally:
++        torch.set_default_dtype(dtype)
++    for factors, row in zip((plan.brightness, plan.contrast), draws[:2], strict=True):
++        assert factors.dtype == torch.float32
++        assert torch.equal(factors, torch.where(draws[2] < p, 0.8 + 0.4 * row, 1.0))
++    for depth in (2, 5):
++        values = torch.linspace(0, 1, 8 * depth * 4, device=device).view(8, 1, depth, 2, 2)
++        result = apply_brightness_contrast(values, plan)
++        assert torch.equal(result, apply_brightness_contrast(values, plan))
++        torch.testing.assert_close(result, _compose_reference(values, plan), rtol=0, atol=1e-5)
++        assert torch.equal(result[draws[2] >= p], values[draws[2] >= p])
++    assert torch.equal(generator.get_state(), control.get_state())
++    assert all(torch.equal(a, b) for a, b in zip(states, _global_states(device), strict=True))
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("adjustment", [-1.0, 0.0, 1.0])
++def test_sampling_fixed_boundaries(device: torch.device, adjustment: float) -> None:
++    bounds = (adjustment, adjustment)
++    plan = sample_brightness_contrast(
++        batch_size=2,
++        device=device,
++        generator=_generator(device),
++        brightness_range=bounds,
++        contrast_range=bounds,
++        p=1.0,
++    )
++    expected = torch.full((2,), 1 + adjustment, device=device)
++    assert torch.equal(plan.brightness, expected)
++    assert torch.equal(plan.contrast, expected)
++
++
++@pytest.fixture(scope="module", params=[0.0, 0.5, 1.0])
++def calibration(request: pytest.FixtureRequest) -> tuple[float, torch.Tensor]:
++    """Observe the seeded CPU distribution without relying on its RNG implementation."""
++    probability = float(request.param)
++    transform = A.Compose(
++        [A.RandomBrightnessContrast(brightness_range=(0.05, 0.2), contrast_range=(-0.2, 0.2), p=probability)],
++        seed=137,
++        strict=True,
++        telemetry=False,
++    )
++    strip = np.array([0.0, 0.25, 0.75, 1.0], dtype=np.float32).reshape(1, 4, 1)
++    samples = np.stack([transform(image=strip)["image"] for _ in range(32768)])
++    return probability, torch.from_numpy(samples).reshape(-1, 4)
++
++
++def _effect_columns(strips: torch.Tensor) -> list[torch.Tensor]:
++    return [
++        2 * (strips[:, 2] - strips[:, 1]),
++        strips.mean(1),
++        (strips == 0).float().mean(1),
++        (strips == 1).float().mean(1),
++    ]
++
++
++def _cdf_distance(left: torch.Tensor, right: torch.Tensor) -> float:
++    points = torch.cat((left, right))
++    first = torch.searchsorted(left.sort().values, points, right=True) / left.numel()
++    second = torch.searchsorted(right.sort().values, points, right=True) / right.numel()
++    return float((first - second).abs().max())
++
++
++def _check_mask(selected: torch.Tensor, probability: float) -> None:
++    if probability != 0.5:
++        assert bool((selected == bool(probability)).all())
++        return
++    masks = selected.view(-1, 8).float()
++    joint = masks.T @ masks / len(masks)
++    torch.testing.assert_close(joint, (torch.ones(8, 8) + torch.eye(8)) / 4, atol=0.04, rtol=0)
++    assert bool((masks.amin(1) != masks.amax(1)).any())
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++def test_sampling_effect_distribution(
++    calibration: tuple[float, torch.Tensor],
++    device: torch.device,
++    dtype: torch.dtype,
++    record_property: Any,
++) -> None:
++    probability, cpu = calibration
++    generator = _generator(device)
++    plans = [
++        sample_brightness_contrast(
++            batch_size=8,
++            device=device,
++            generator=generator,
++            brightness_range=(0.05, 0.2),
++            contrast_range=(-0.2, 0.2),
++            p=probability,
++        )
++        for _ in range(4096)
++    ]
++    brightness = torch.cat([plan.brightness for plan in plans])
++    contrast = torch.cat([plan.contrast for plan in plans])
++    values = torch.tensor([0, 0.25, 0.75, 1], device=device, dtype=dtype).expand(32768, 1, 2, 1, 4)
++    result = apply_brightness_contrast(values, BrightnessContrastPlan(brightness, contrast))
++    assert torch.equal(result[:, :, 0], result[:, :, 1])
++    observed = result[:, 0, 0, 0].float().cpu()
++    brightness, contrast = brightness.cpu(), contrast.cpu()
++    active = brightness != 1
++    _check_mask(active, probability)
++    assert torch.equal(contrast[~active], torch.ones_like(contrast[~active]))
++    assert torch.equal(observed[~active], values[:, 0, 0, 0].cpu().float()[~active])
++    cpu_brightness = cpu[:, 1] + cpu[:, 2]
++    cpu_active = cpu_brightness > 1.025
++    record_property("selected", int(active.sum()))
++    record_property("cpu_selected", int(cpu_active.sum()))
++    if probability == 0:
++        assert not bool(cpu_active.any())
++        return
++    first = ((brightness[active] - 1.05) / 0.15 * 4).long().clamp(0, 3)
++    second = ((contrast[active] - 0.8) / 0.4 * 4).long().clamp(0, 3)
++    bins = torch.bincount(first * 4 + second, minlength=16) / active.sum()
++    assert float((bins - 1 / 16).abs().max()) <= 0.02
++    cpu_contrast = 2 * (cpu[:, 2] - cpu[:, 1]) / cpu_brightness
++    actual = [brightness, contrast, *_effect_columns(observed)]
++    expected = [cpu_brightness, cpu_contrast, *_effect_columns(cpu.to(dtype).float())]
++    for name, measured, reference in zip(
++        ("brightness", "contrast", "gain", "mean", "low", "high"), actual, expected, strict=True
++    ):
++        distance = _cdf_distance(measured[active], reference[cpu_active])
++        record_property(name, distance)
++        assert distance <= 0.03, name
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.parametrize("mode", ["active", "identity", "empty", "strided"])
++@pytest.mark.parametrize("field", [0, 1, 2], ids=["values", "brightness", "contrast"])
++@pytest.mark.parametrize("forward", [False, True])
++def test_volume_training_and_storage(
++    device: torch.device, dtype: torch.dtype, mode: str, field: int, forward: bool
++) -> None:
++    values = torch.linspace(0, 1, 48, dtype=dtype, device=device).view(2, 1, 2, 3, 4)
++    plan = _volume_plan(device, [0.5, 1.5], [1.25, 0.5])
++    if mode == "identity":
++        plan = _volume_plan(device, [1.0] * 2, [1.0] * 2)
++    elif mode == "empty":
++        values = values[..., :0]
++    elif mode == "strided":
++        values = values[..., ::2]
++    inputs = [values, plan.brightness, plan.contrast]
++    expected = values.clone() if mode in ("empty", "identity") else _compose_reference(values, plan)
++    originals = [(v.clone(), v.stride(), v.untyped_storage().resizable()) for v in inputs]
++    source = inputs[field]
++    with forward_ad.dual_level():
++        if forward:
++            inputs[field] = forward_ad.make_dual(source, torch.ones_like(source))
++        else:
++            inputs[field] = source.requires_grad_()
++        replay = BrightnessContrastPlan(inputs[1], inputs[2])
++        result = apply_brightness_contrast(inputs[0], replay)
++        assert not result.is_inference() and not result.requires_grad and result.grad_fn is None
++        assert forward_ad.unpack_dual(result).tangent is None
++        model = torch.ones_like(result, requires_grad=True)
++        (model * result).sum().backward()
++        assert source.grad is None
++        torch.testing.assert_close(model.grad, expected, atol=_tolerance(dtype), rtol=0)
++        other = apply_brightness_contrast(inputs[0], replay)
++        result.fill_(0)
++        torch.testing.assert_close(other, expected, atol=_tolerance(dtype), rtol=0)
++    for tensor, (original, stride, resizable) in zip(inputs, originals, strict=True):
++        assert torch.equal(tensor, original)
++        assert tensor.stride() == stride and tensor.untyped_storage().resizable() == resizable
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("rank", [3, 4, 5])
++@pytest.mark.parametrize("field", [0, 1, 2])
++@pytest.mark.parametrize("dtype", _FLOATS)
++def test_volume_and_image_lazy_sign(device: torch.device, rank: int, field: int, dtype: torch.dtype) -> None:
++    shape = (1,) * (rank - 1) + (2,)
++    values = torch.tensor([0.25, 0.75], device=device, dtype=dtype).view(shape)
++    inputs = [values, torch.ones(1, device=device), torch.ones(1, device=device)]
++    backing = torch.tensor([-2j], device=device)
++    inputs[field] = torch._neg_view(-values) if field == 0 else backing.conj().imag
++    assert inputs[field].is_neg()
++    result = apply_brightness_contrast(inputs[0], BrightnessContrastPlan(inputs[1], inputs[2]))
++    expected = [[0.25, 0.75], [0.5, 1.0], [0.0, 1.0]][field]
++    assert torch.equal(result, values.new_tensor(expected).view(shape))
++    assert inputs[field].is_neg()
++    assert backing.item() == -2j
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("rank", [3, 4])
++@pytest.mark.parametrize("field", [0, 1, 2])
++def test_volume_and_image_forward_ad(device: torch.device, rank: int, field: int) -> None:
++    values = torch.full((2,) + (1,) * (rank - 1), 0.25, device=device)
++    tensors = [values, torch.full((2,), 2.0, device=device), torch.ones(2, device=device)]
++    with forward_ad.dual_level():
++        tensors[field] = forward_ad.make_dual(tensors[field], torch.ones_like(tensors[field]))
++        output = apply_brightness_contrast(tensors[0], BrightnessContrastPlan(tensors[1], tensors[2]))
++        assert forward_ad.unpack_dual(output).tangent is None
++        assert torch.equal(output, torch.full_like(values, 0.5))
++
++
++@pytest.mark.parametrize("shape", [(4, 256, 256), (4, 3, 65, 67)])
++@pytest.mark.parametrize("dtype", [torch.uint8, torch.float16, torch.float32])
++def test_image_cpu_reuses_owned_storage(shape: tuple[int, ...], dtype: torch.dtype, tmp_path: Path) -> None:
++    # AX #1079. Repeated image allocations hid the cost of plan validation on small batches.
++    data = torch.rand(shape, generator=torch.Generator().manual_seed(137))
++    values = data.mul(256).floor().byte() if dtype == torch.uint8 else data.to(dtype)
++    original = values.clone()
++    plan = _plan([1.0, 0.5, 1.5, 1.2], [1.0, 1.5, 0.5, 0.0])
++    means = values.mean(dim=(-2, -1), dtype=torch.float32).view(len(values), -1)
++    if means.size(1) == 3:
++        centers = (means * torch.tensor([0.299, 0.587, 0.114])).sum(dim=1)
++    else:
++        centers = means[:, 0]
++    broadcast = (len(values),) + (1,) * (values.ndim - 1)
++    offsets = centers * (1 - plan.contrast)
++    top = 255.0 if dtype == torch.uint8 else 1.0
++    adjusted = (values.float() * plan.contrast.view(broadcast) + offsets.view(broadcast)).clamp(0, top)
++    if dtype == torch.uint8:
++        adjusted = adjusted.floor()
++    expected = (adjusted * plan.brightness.view(broadcast)).clamp(0, top).to(dtype)
++    apply_brightness_contrast(values, plan)
++    gc.collect()
++    result, peak = measure_peak_tensor_bytes(lambda: apply_brightness_contrast(values, plan), tmp_path / "images.json")
++    assert torch.equal(result, expected)
++    # One float32 destination, plus the final cast for the narrower dtypes.
++    assert result.nbytes <= peak <= values.numel() * 4 + (0 if dtype == torch.float32 else result.nbytes) + 65536
++    result.zero_()
++    assert torch.equal(values, original)
++
++
++@pytest.mark.parametrize("batch_size", [4, 16])
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.parametrize("layout", ["contiguous", "channels_last", "strided", "negative"])
++def test_volume_cpu_memory(batch_size: int, dtype: torch.dtype, layout: str, tmp_path: Path) -> None:
++    width = 256 if layout == "strided" else 128
++    values = torch.full((batch_size, 3, 8, 128, width), 0.25, dtype=dtype)
++    if layout == "channels_last":
++        values = values.contiguous(memory_format=torch.channels_last_3d)
++    if layout == "strided":
++        values = values[..., ::2]
++    elif layout == "negative":
++        values = torch._neg_view(-values)
++    plan = _volume_plan(CPU, [2.0] * batch_size, [0.5] * batch_size)
++    apply_brightness_contrast(values, plan)
++    # The profiler also reports CUDA frees from unreachable launch spies in earlier tests.
++    gc.collect()
++    result, peak = measure_peak_tensor_bytes(lambda: apply_brightness_contrast(values, plan), tmp_path / "memory.json")
++    budget = 65536 + 128 * batch_size * 3 * 8 + 4 * min(1048576, (values.numel() + 1) // 2)
++    assert result.nbytes <= peak <= result.nbytes + budget
++    assert torch.equal(result, torch.full_like(values, 0.5))
++    del result
++    trace = tmp_path / "release.json"
++    reference, _ = measure_peak_tensor_bytes(lambda: weakref.ref(apply_brightness_contrast(values, plan)), trace)
++    assert reference() is None
++    events = json.loads(trace.read_text())["traceEvents"]
++    sizes = [e["args"]["Bytes"] for e in events if e.get("name") == "[memory]" and e["args"]["Device Type"] == 0]
++    assert sizes and sum(sizes) == 0
++    if dtype == torch.float16:
++        assert max(sizes) < values.numel() * 4
++        scratch = brightness_contrast._volume_scratch(values)
++        assert scratch.nbytes in sizes
++        assert values.nbytes in sizes
++        if values.is_neg():
++            tiles = brightness_contrast._volume_tiles(values.shape, scratch.numel())
++            for tile in {values[index].nbytes for index in tiles}:
++                assert tile in sizes and tile + scratch.nbytes <= 4 * min(1048576, (values.numel() + 1) // 2)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("rank", [4, 5])
++def test_volume_and_image_current_stream_no_sync(rank: int) -> None:
++    device = torch.device("cuda:0")
++    stream = torch.cuda.Stream()
++    with torch.cuda.stream(stream):
++        values = torch.full((2, 3) + (7,) * (rank - 2), 0.25, device=device)
++        plan = _volume_plan(device, [0.5, 2.0], [0.5, 2.0])
++        previous = torch.cuda.get_sync_debug_mode()
++        try:
++            torch.cuda.set_sync_debug_mode("error")
++            result = apply_brightness_contrast(values, plan)
++        finally:
++            torch.cuda.set_sync_debug_mode(previous)
++    stream.synchronize()
++    expected = values.new_tensor([0.125, 0.5]).view(2, *([1] * (rank - 1)))
++    torch.testing.assert_close(result, expected.expand_as(values), atol=1e-5, rtol=0)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("target", ["cuda", "cuda:0", torch.device("cuda:0")])
++def test_sampling_implicit_cuda_generator(target: Any) -> None:
++    generator = torch.Generator(device="cuda").manual_seed(137)
++    expected = _cuda_plan(2)
++    actual = sample_brightness_contrast(
++        batch_size=2,
++        device=target,
++        generator=generator,
++        brightness_range=(-0.6, 0.8),
++        contrast_range=(-0.9, 0.9),
++        p=0.8,
++    )
++    assert torch.equal(actual.brightness, expected.brightness)
++    assert torch.equal(actual.contrast, expected.contrast)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.parametrize("size", [1023, 1024, 1025])
++def test_volume_dispatch_and_retry(device: torch.device, dtype: torch.dtype, size: int) -> None:
++    values = torch.linspace(0, 1, 30 * size, device=device).reshape(2, 3, 5, 1, size).to(dtype)
++    plan = _volume_plan(device, [0.75, 1.5], [1.25, 0.5])
++    original = values.clone()
++    with (
++        patch.object(brightness_contrast, "_volume_cuda_module", return_value=None),
++        patch.object(brightness_contrast, "_apply_volume_portable", side_effect=torch.OutOfMemoryError) as failed,
++    ):
++        with pytest.raises(torch.OutOfMemoryError):
++            apply_brightness_contrast(values, plan)
++        failed.assert_called_once()
++    with patch.object(brightness_contrast, "_cuda_module") as image_kernel:
++        result = apply_brightness_contrast(values, plan)
++        image_kernel.assert_not_called()
++    assert torch.equal(values, original)
++    torch.testing.assert_close(result, _compose_reference(values, plan), rtol=0, atol=_tolerance(dtype))
++
++
++@pytest.mark.parametrize("shape", [(1, 1, 1, 7, 11), (1, 5, 1, 5, 7), (2, 3, 2, 5, 7)])
++def test_volume_split_statistics(shape: tuple[int, ...]) -> None:
++    values = torch.rand(shape, generator=_generator(CPU)).half()
++    plan = _volume_plan(CPU, [0.75] * len(values), [1.25] * len(values))
++    # An artificially small scratch tensor forces partial rows, channels and slice tails.
++    with patch.object(brightness_contrast, "_volume_scratch", return_value=torch.empty(5)):
++        result = apply_brightness_contrast(values, plan)
++    torch.testing.assert_close(result, _compose_reference(values, plan), rtol=0, atol=2**-10)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("negative", [False, True])
++def test_volume_split_plane_mean_before_rounding(device: torch.device, negative: bool) -> None:
++    # Each dark row contributes less than half an FP32 ulp of the accumulated bright rows.
++    rows = torch.ones((1, 1, 1, 1024, 1), device=device, dtype=torch.float16)
++    rows[..., 512:, :] = 3 / 2**17
++    for bands in (rows, rows.flip(-2)):
++        values = bands.expand(-1, -1, -1, -1, 32)
++        if negative:
++            values = torch._neg_view(-bands).expand_as(values)
++        scratch = torch.empty(32, device=device, dtype=torch.float32)
++        reference = bands.double().mean(dim=(1, 3, 4))
++        means = brightness_contrast._volume_means(values, scratch)
++        assert means.dtype == torch.float32
++        torch.testing.assert_close(means.double(), reference, rtol=0, atol=1e-5)
++        with (
++            patch.object(brightness_contrast, "_volume_scratch", return_value=scratch),
++            patch.object(brightness_contrast, "_volume_cuda_module", side_effect=AssertionError),
++        ):
++            result = apply_brightness_contrast(values, _volume_plan(device, [1.0], [0.0]))
++        torch.testing.assert_close(result, reference.half().view(1, 1, 1, 1, 1).expand_as(values))
++
++
++@pytest.mark.usefixtures("triton_cuda")
++@pytest.mark.parametrize("size", [65535, 65536])
++def test_volume_support_preserves_image_grid_limit(size: int) -> None:
++    values = torch.full((size, 1, 1), 64, dtype=torch.uint8, device="cuda")
++    plan = BrightnessContrastPlan(torch.ones(size, device="cuda"), torch.zeros(size, device="cuda"))
++    cuda = pytest.importorskip("albumentations.batch._brightness_contrast_cuda")
++    with patch.object(cuda, "brightness_contrast", wraps=cuda.brightness_contrast) as fused:
++        result = apply_brightness_contrast(values, plan)
++    assert fused.call_count == int(size == 65535)
++    assert torch.equal(result, values)
++
++
++@pytest.fixture
++def cuda_volume(triton_cuda: None) -> tuple[Any, torch.Tensor, BrightnessContrastPlan]:
++    cuda = pytest.importorskip("albumentations.batch._brightness_contrast_cuda")
++    values = torch.linspace(0, 1, 2 * 3 * 5 * 7 * 11, device="cuda").view(2, 3, 5, 7, 11).half()
++    return cuda, values, _volume_plan(values.device, [0.75, 1.5], [1.25, 0.5])
++
++
++def test_volume_cuda_dispatch_and_grid(cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan]) -> None:
++    cuda, values, plan = cuda_volume
++    expected = _compose_reference(values, plan)
++    limit = 2**31 - 1
++    assert cuda._volume_grid_fits(limit, limit)
++    assert not cuda._volume_grid_fits(limit + 1, 1)
++    assert not cuda._volume_grid_fits(1, limit + 1)
++    cuda._volume_kernels.cache_clear()
++    with patch.object(cuda, "_prepare_launch", wraps=cuda._prepare_launch) as prepare:
++        with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
++            for _ in range(2):
++                actual = apply_brightness_contrast(values, plan)
++                torch.cuda.synchronize()
++                torch.testing.assert_close(actual, expected, atol=2**-10, rtol=0)
++        assert prepare.call_count == 3
++    with patch.object(cuda, "_prepare_volume", side_effect=AssertionError):
++        for fallback in (values.float(), values[..., ::2], values.contiguous(memory_format=torch.channels_last_3d)):
++            result = apply_brightness_contrast(fallback, plan)
++            torch.testing.assert_close(
++                result, _compose_reference(fallback, plan), atol=_tolerance(fallback.dtype), rtol=0
++            )
++        with patch.object(cuda, "_synchronous_compiler", return_value=False):
++            actual = apply_brightness_contrast(values, plan)
++            torch.testing.assert_close(actual, expected, atol=2**-10, rtol=0)
++
++
++@pytest.mark.parametrize("stage", [0, 1, 2])
++@pytest.mark.parametrize("error", ["compile", "cancelled", "compiler", "driver", "oom", "unexpected", "interrupt"])
++def test_volume_cuda_setup_failures(
++    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
++    stage: int,
++    error: str,
++) -> None:
++    cuda, values, plan = cuda_volume
++    cuda._volume_kernels.cache_clear()
++    expected = _compose_reference(values, plan)
++    failures = {
++        "compile": cuda.COMPILATION_ERRORS[0](None, None, "compilation failed"),
++        "cancelled": cuda._VolumeUnavailableError(),
++        "compiler": RuntimeError("Failed to find C compiler."),
++        "driver": AssertionError("libcuda.so cannot found!"),
++        "oom": torch.cuda.OutOfMemoryError(),
++        "unexpected": RuntimeError("invalid cache"),
++        "interrupt": KeyboardInterrupt(),
++    }
++    problem = failures[error]
++    outcomes = [None] * stage + [problem]
++    with patch.object(cuda, "_prepare_launch", side_effect=outcomes) as prepare:
++        with patch.object(torch, "empty_like", side_effect=AssertionError):
++            if error in {"oom", "unexpected", "interrupt"}:
++                with pytest.raises(type(problem)):
++                    cuda.apply_volume(values, plan.brightness, plan.contrast)
++            else:
++                assert cuda.apply_volume(values, plan.brightness, plan.contrast) is None
++        assert prepare.call_count == stage + 1
++    assert cuda._volume_kernels.cache_info().currsize == 0
++    with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
++        result = apply_brightness_contrast(values, plan)
++    torch.testing.assert_close(result, expected, atol=2**-10, rtol=0)
++
++
++@pytest.mark.parametrize("stage", [0, 1, 2])
++@pytest.mark.parametrize("failure", [RuntimeError, torch.cuda.OutOfMemoryError])
++def test_volume_cuda_launch_errors_propagate(
++    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
++    stage: int,
++    failure: type[Exception],
++) -> None:
++    cuda, values, plan = cuda_volume
++    launches = [Mock(wraps=kernel) for kernel in cuda._volume_kernels(values.device, values.shape)]
++    launches[stage].side_effect = failure("kernel launch")
++    with patch.object(cuda, "_prepare_volume", return_value=launches), pytest.raises(failure, match="kernel launch"):
++        apply_brightness_contrast(values, plan)
++    assert [launch.call_count for launch in launches] == [int(i <= stage) for i in range(3)]
++    result = apply_brightness_contrast(values, plan)
++    torch.testing.assert_close(result, _compose_reference(values, plan), atol=2**-10, rtol=0)
++
++
++def _cuda_stats() -> dict[str, int]:
++    torch.cuda.synchronize()
++    return torch.cuda.memory_stats()
++
++
++def _workspace_limit(values: torch.Tensor, native: bool) -> int:
++    batch, channels, depth = values.shape[:3]
++    scratch = 0 if native else 4 * min(1048576, (values.numel() + 1) // 2)
++    return values.nbytes + 65536 + 128 * batch * channels * depth + scratch
++
++
++def _cuda_deltas(before: dict[str, int], held: dict[str, int], released: dict[str, int]) -> dict[str, int]:
++    deltas = {}
++    for counter in ("requested", "allocated"):
++        current = f"{counter}_bytes.all.current"
++        start = before.get(current, 0)
++        end = released.get(current, 0)
++        if start and end:
++            assert start == end, f"{counter} live drift"
++            peak = held.get(f"{counter}_bytes.all.peak", 0)
++            if peak > start and held.get(current, 0) > start:
++                deltas[counter] = peak - start
++    return deltas
++
++
++def _volume_cuda_peak(
++    values: torch.Tensor,
++    plan: BrightnessContrastPlan,
++    expected: torch.Tensor,
++    *,
++    native: bool,
++    allocations: list[tuple[int, int]],
++) -> bool:
++    before = _cuda_stats()
++    torch.cuda.reset_peak_memory_stats()
++    destination = replay_cuda_allocations(allocations, values.device)
++    held = _cuda_stats()
++    del destination
++    limits = _cuda_deltas(before, held, _cuda_stats())
++    if "requested" in limits:
++        assert limits["requested"] <= _workspace_limit(values, native)
++    source = values.clone()
++    brightness, contrast = plan.brightness.clone(), plan.contrast.clone()
++    states = _global_states(values.device)
++    previous = torch.cuda.get_sync_debug_mode()
++    measured = True
++    with patch.object(
++        brightness_contrast, "_apply_volume_portable", wraps=brightness_contrast._apply_volume_portable
++    ) as portable:
++        for iteration in (1, 2):
++            before = _cuda_stats()
++            torch.cuda.reset_peak_memory_stats()
++            try:
++                torch.cuda.set_sync_debug_mode("error")
++                result = apply_brightness_contrast(values, plan)
++            finally:
++                torch.cuda.set_sync_debug_mode(previous)
++            held = _cuda_stats()
++            assert portable.call_count == (0 if native else iteration), "wrong volume route"
++            assert result.data_ptr() != values.data_ptr(), "aliased result"
++            torch.testing.assert_close(result, expected, atol=_tolerance(values.dtype), rtol=0)
++            result.zero_()
++            del result
++            delta = _cuda_deltas(before, held, _cuda_stats())
++            available = limits.keys() & delta.keys()
++            for counter in available:
++                assert values.nbytes <= delta[counter] <= limits[counter], f"{counter} peak"
++            measured &= bool(available)
++            assert torch.equal(source, values)
++            assert torch.equal(plan.brightness, brightness) and torch.equal(plan.contrast, contrast)
++            assert all(torch.equal(a, b) for a, b in zip(states, _global_states(values.device), strict=True))
++    return measured
++
++
++@pytest.mark.parametrize("batch_size", [4, 16])
++@pytest.mark.parametrize("layout", ["native", "forced", "strided", "channels_last", "negative"])
++@pytest.mark.parametrize("dtype", _FLOATS)
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++def test_volume_cuda_workspace(
++    batch_size: int, layout: str, dtype: torch.dtype, request: pytest.FixtureRequest
++) -> None:
++    native = layout == "native" and dtype == torch.float16
++    if native:
++        request.getfixturevalue("triton_cuda")
++    width = 256 if layout == "strided" else 128
++    values = torch.full((batch_size, 3, 8, 128, width), 0.25, dtype=dtype, device="cuda")
++    if layout == "strided":
++        values = values[..., ::2]
++    elif layout == "channels_last":
++        values = values.contiguous(memory_format=torch.channels_last_3d)
++    elif layout == "negative":
++        values = torch._neg_view(-values)
++    plan = _volume_plan(values.device, [2.0] * batch_size, [0.5] * batch_size)
++    expected = torch.full_like(values, 0.5)
++    module = None if layout == "forced" else brightness_contrast._volume_cuda_module(values.device) if native else None
++    with patch.object(brightness_contrast, "_volume_cuda_module", return_value=module):
++        apply_brightness_contrast(values, plan)
++        gc.collect()
++        allocations = volume_cuda_allocations(
++            lambda: apply_brightness_contrast(values, plan),
++            (values, plan.brightness, plan.contrast),
++            owner=module if native else brightness_contrast,
++            method="apply_volume" if native else "_apply_volume_portable",
++            native=native,
++        )
++        if not _volume_cuda_peak(values, plan, expected, native=native, allocations=allocations):
++            pytest.skip("No complete calibrated CUDA memory counter")
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("counter", ["requested", "allocated"])
++@pytest.mark.parametrize("missing", [None, 0])
++def test_volume_missing_peak_counters(counter: str, missing: int | None) -> None:
++    values = torch.full((2, 1, 1, 4, 4), 0.25, device="cuda")
++    plan = _volume_plan(values.device, [2.0] * 2, [1.0] * 2)
++    expected = values * 2
++    limit = values.nbytes
++    for sample in range(9):
++        for field in ["current", "peak"] if sample % 3 == 1 else ["current"]:
++            records = []
++            for index in range(9):
++                size = limit if index == 1 else values.nbytes
++                records.append(
++                    {
++                        f"{name}_bytes.all.{key}": 1024 + (size if index % 3 == 1 else 0)
++                        for name in ("allocated", "requested")
++                        for key in ("current", "peak")
++                    }
++                )
++            broken = f"{counter}_bytes.all.{field}"
++            if missing is None:
++                del records[sample][broken]
++            else:
++                records[sample][broken] = missing
++            with patch(f"{__name__}._cuda_stats", side_effect=records):
++                assert _volume_cuda_peak(values, plan, expected, native=False, allocations=[(0, values.nbytes)])
++            other = "allocated" if counter == "requested" else "requested"
++            for record in records:
++                record.pop(f"{other}_bytes.all.peak")
++            with patch(f"{__name__}._cuda_stats", side_effect=records):
++                assert not _volume_cuda_peak(values, plan, expected, native=False, allocations=[(0, values.nbytes)])
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("fault", ["result", "drift", "route", "oversize", "ownership", "clean"])
++def test_volume_memory_replay_controls(fault: str) -> None:
++    values = torch.full((2, 1, 1, 4, 4), 0.25, device="cuda")
++    plan = _volume_plan(values.device, [2.0] * 2, [1.0] * 2)
++    expected = values * 2
++    calls = 0
++
++    def run(*args: Any) -> torch.Tensor:
++        nonlocal calls
++        calls += 1
++        result = brightness_contrast.apply_brightness_contrast(*args)
++        if calls == 2:
++            if fault == "result":
++                result.zero_()
++            if fault == "ownership":
++                return values
++        return result
++
++    key = "requested_bytes.all.current"
++    readings = [{key: 1024} for _ in range(9)]
++    if fault == "drift":
++        readings[8][key] += 256
++    if fault == "oversize":
++        for index in (1, 4, 7):
++            readings[index][key] += values.nbytes
++            readings[index]["requested_bytes.all.peak"] = 1024 + values.nbytes + (256 if index == 7 else 0)
++    with (
++        patch(f"{__name__}._cuda_stats", side_effect=readings),
++        patch(f"{__name__}.apply_brightness_contrast", side_effect=run),
++    ):
++        if fault == "clean":
++            assert not _volume_cuda_peak(values, plan, expected, native=False, allocations=[(0, values.nbytes)])
++        else:
++            with pytest.raises(AssertionError):
++                _volume_cuda_peak(values, plan, expected, native=fault == "route", allocations=[(0, values.nbytes)])
++    assert calls == (1 if fault == "route" else 2)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
++def test_sampling_rejects_global_generator(device: torch.device, p: float) -> None:
++    with torch.random.fork_rng(devices=[] if device.type == "cpu" else [0]):
++        default = torch.default_generator if device.type == "cpu" else torch.cuda.default_generators[0]
++        state = default.get_state()
++        with pytest.raises(ValueError, match="private"):
++            sample_brightness_contrast(batch_size=8, device=device, generator=default, p=p)
++        assert torch.equal(default.get_state(), state)
++        private = default.clone_state()
++        control = default.clone_state()
++        sample_brightness_contrast(batch_size=8, device=device, generator=private, p=p)
++        torch.rand((3, 8), device=device, generator=control)
++        assert torch.equal(private.get_state(), control.get_state())
++        assert torch.equal(default.get_state(), state)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("method", ["get", "set"])
++@pytest.mark.parametrize("p", [0.0, 0.5, 1.0])
++def test_sampling_global_generator_alias(method: str, p: float) -> None:
++    device = torch.device("cuda:0")
++    with torch.random.fork_rng(devices=[0]):
++        owner = torch.cuda.default_generators[0]
++        torch.rand(7, device=device)
++        alias = owner.graphsafe_get_state()
++        if method == "set":
++            alias = _generator(device)
++            alias.graphsafe_set_state(owner)
++        with pytest.raises(ValueError, match="Brightness"):
++            sample_brightness_contrast(batch_size=8, device=device, generator=alias, p=-1)
++        rand = torch.rand
++
++        def fail_after_draw(*args: Any, **kwargs: Any) -> None:
++            rand(*args, **kwargs)
++            raise torch.OutOfMemoryError
++
++        before = owner.get_state()
++        with patch.object(torch, "rand", fail_after_draw), pytest.raises(torch.OutOfMemoryError):
++            sample_brightness_contrast(batch_size=8, device=device, generator=alias, p=p)
++        assert torch.equal(owner.get_state(), before)
++        torch.rand(3, device=device)
++        assert torch.equal(alias.get_state(), owner.get_state())
++        state = owner.get_state()
++        peer = owner.clone_state()
++        draws = rand((3, 8), device=device, generator=peer)
++
++        def observe(*args: Any, **kwargs: Any) -> torch.Tensor:
++            result = rand(*args, **kwargs)
++            assert torch.equal(state, owner.get_state())
++            return result
++
++        with patch.object(torch, "rand", observe):
++            plan = sample_brightness_contrast(
++                batch_size=8, device=device, generator=alias, p=p, contrast_range=(0.5, 0.5)
++            )
++        torch.testing.assert_close(
++            plan.brightness, torch.where(draws[2] < p, 0.8 + 0.4 * draws[0], 1.0), atol=0, rtol=0
++        )
++        torch.testing.assert_close(plan.contrast, torch.where(draws[2] < p, 1.5, 1.0))
++        assert torch.equal(alias.get_state(), peer.get_state())
++        assert torch.equal(torch.rand(4, device=device, generator=peer), torch.rand(4, device=device, generator=alias))
++        assert torch.equal(owner.get_state(), state)
++
++
++@pytest.mark.parametrize("device", _DEVICES)
++@pytest.mark.parametrize("rank", [3, 4, 5])
++@pytest.mark.parametrize("mode", ["active", "empty", "strided", "identity", "negative"])
++def test_inference_context_returns_training_tensor(device: torch.device, rank: int, mode: str) -> None:
++    source = torch.full((2,) + (3,) * (rank - 1), 0.25, dtype=torch.float16, device=device)
++    with torch.inference_mode():
++        values = source.clone() if mode == "active" else source
++        if mode == "empty":
++            values = source[:0]
++        elif mode == "strided":
++            values = source[..., ::2]
++        elif mode == "negative":
++            values = torch._neg_view(-source)
++        gains = [1.0 if mode == "identity" else 2.0] * len(values)
++        plan = _volume_plan(device, gains, [1.0] * len(values))
++        result = apply_brightness_contrast(values, plan)
++        other = apply_brightness_contrast(values, plan)
++        bad = _volume_plan(device, [1.0], [1.0])
++        with pytest.raises(ValueError, match="Brightness"):
++            apply_brightness_contrast(values, bad)
++        assert torch.is_inference_mode_enabled()
++    assert not result.is_inference() and not other.is_inference()
++    result.zero_()
++    expected = torch.full_like(other, 0.25 if mode == "identity" else 0.5)
++    assert torch.equal(other, expected)
++    model = torch.ones_like(other, requires_grad=True)
++    (other * model).sum().backward()
++    assert model.grad is not None and torch.equal(model.grad, expected)
++    assert torch.equal(source, torch.full_like(source, 0.25))
++
++
++@pytest.mark.usefixtures("triton_cuda")
++@pytest.mark.parametrize(
++    ("channels", "dark", "gain"), [(32, 0.125, 0.0), (33, 0.25, 0.0), (1024, 3 / 2**17, 0.0), (2**19, 3 / 256, 13 / 16)]
++)
++def test_volume_cuda_channel_order_precision(channels: int, dark: float, gain: float) -> None:
++    cuda = pytest.importorskip("albumentations.batch._brightness_contrast_cuda")
++    source = torch.ones(1, channels, 1, 1, 1, dtype=torch.float16, device="cuda")
++    source[:, channels // 2 :] = dark
++    plan = _volume_plan(source.device, [1.0], [gain])
++    for values in (source, source.flip(1)):
++        mean = values.double().mean((1, 3, 4))
++        expected = (values.double() * gain + mean[:, None, :, None, None] * (1 - gain)).half()
++        launches = [Mock(wraps=handle) for handle in cuda._volume_kernels(values.device, values.shape)]
++        with (
++            patch.object(cuda, "_prepare_volume", return_value=launches),
++            patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError),
++        ):
++            result = apply_brightness_contrast(values, plan)
++        torch.cuda.synchronize()
++        assert [call.call_count for call in launches] == [1, 1, 1]
++        offset = launches[1].call_args.args[2]
++        torch.testing.assert_close(offset.double(), mean * (1 - gain), atol=1e-5, rtol=0)
++        torch.testing.assert_close(result, expected, atol=2**-10, rtol=0)
++        with patch.object(brightness_contrast, "_volume_cuda_module", return_value=None):
++            portable = apply_brightness_contrast(values, plan)
++        torch.testing.assert_close(portable, expected, atol=2**-10, rtol=0)
++        torch.testing.assert_close(
++            result.squeeze(2), apply_brightness_contrast(values.squeeze(2), plan), atol=2**-10, rtol=0
++        )
++
++
++@pytest.mark.parametrize(
++    "case",
++    [
++        "triton",
++        "triton._C.libtriton",
++        "triton.compiler.errors",
++        "triton.language",
++        "missing-api",
++        "missing-symbol",
++        "damaged",
++        "basename",
++        "foreign-library",
++        "foreign",
++        "oom",
++        "initializer",
++    ],
++)
++def test_volume_cold_import_classification(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
++    # Start at the volume loader without requiring a working CUDA installation.
++    device = torch.device("cuda:0")
++    library = tmp_path / "triton" / "_C" / "libtriton.so"
++    problem: Exception
++    if case in {"damaged", "basename", "foreign-library"}:
++        if case == "foreign-library":
++            library = tmp_path / "libtriton.so"
++        name = "triton._C.libtriton" if case == "damaged" else "libtriton"
++        problem = ImportError(f"{library}: file too short", name=name, path=str(library))
++    elif case == "missing-api":
++        problem = ImportError("cannot import name 'language' from 'triton' (unknown location)", name="triton")
++    elif case == "missing-symbol":
++        problem = ImportError(
++            f"cannot import name 'getenv' from 'triton._C.libtriton' ({library})",
++            name="triton._C.libtriton",
++            path=str(library),
++        )
++    elif case == "oom":
++        problem = ImportError(
++            f"{library}: failed to map segment from shared object", name="triton._C.libtriton", path=str(library)
++        )
++    elif case == "initializer":
++        problem = ImportError("triton initializer failed", name="triton")
++    else:
++        problem = ModuleNotFoundError(name=case)
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(torch.version, "cuda", "13.2")
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (8, 9))
++    load = brightness_contrast._volume_cuda_module
++    load.cache_clear()
++    try:
++        with patch.object(brightness_contrast, "import_module", side_effect=problem) as acquire:
++            if case in {"foreign", "foreign-library", "oom", "initializer"}:
++                with pytest.raises(ImportError) as error:
++                    load(device)
++                assert error.value is problem
++                assert load.cache_info().currsize == 0
++            else:
++                assert load(device) is None
++                assert load(device) is None
++            acquire.assert_called_once()
++    finally:
++        load.cache_clear()
++
++
++@pytest.mark.parametrize(
++    "detail",
++    [
++        "{path}: ELF file data encoding not little-endian",
++        "{path}: only ET_DYN and ET_EXEC can be loaded",
++        "{path}: object file has no dynamic section",
++        "{path}: undefined symbol: missing_symbol",
++        "dynamic module does not define module export function (PyInit_libtriton)",
++        "libhelper.so: cannot open shared object file: No such file or directory",
++    ],
++)
++def test_volume_triton_extension_diagnostics(tmp_path: Path, detail: str) -> None:
++    path = tmp_path / "triton" / "_C" / "libtriton.so"
++    message = detail.format(path=path)
++    for consumer in (path, tmp_path / "libtriton.so", None):
++        error = ImportError(message, name="libtriton", path=str(consumer) if consumer else None)
++        assert brightness_contrast._missing_triton_component(error) is (consumer == path)
++
++
++def _backend_registry(package: Path, damage: str) -> None:
++    (package / "__init__.py").write_text("import triton.backends\n")
++    backend = package / "backends" / "nvidia"
++    backend.mkdir(parents=True)
++    (backend / "__init__.py").touch()
++    name = "external_backend.driver" if damage == "plugin" else "triton.backends.nvidia.driver"
++    if damage == "compiler":
++        name = "triton.backends.nvidia.compiler"
++    if damage == "initializer":
++        (backend / "driver.py").write_text(f"raise ModuleNotFoundError(name={name!r})\n")
++    (backend.parent / "__init__.py").write_text(
++        f"import importlib\ndef _discover_backends():\n    importlib.import_module({name!r})\n_discover_backends()\n"
++    )
++
++
++@pytest.mark.parametrize(
++    "damage",
++    [
++        "missing",
++        "symbol",
++        "library",
++        "child",
++        "autotuner",
++        "native",
++        "explicit",
++        "foreign",
++        "compiler",
++        "driver",
++        "initializer",
++        "plugin",
++    ],
++)
++def test_volume_import_missing_extension(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
++    package = tmp_path / "triton"
++    extension = package / "_C"
++    extension.mkdir(parents=True)
++    (package / "__init__.py").write_text("from triton._C.libtriton import getenv\n")
++    (extension / "__init__.py").touch()
++    if damage == "child":
++        (package / "__init__.py").write_text("from ._utils import warn_once\n")
++    elif damage == "autotuner":
++        (package / "__init__.py").write_text("from .runtime.errors import AutotunerError\n")
++        (package / "runtime").mkdir()
++        (package / "runtime" / "__init__.py").touch()
++        (package / "runtime" / "errors.py").touch()
++    elif damage == "native":
++        (package / "__init__.py").write_text("from triton._C.libtriton import native_specialize_impl, ir\n")
++        (extension / "libtriton.py").touch()
++    elif damage == "explicit":
++        (package / "__init__.py").write_text("raise ModuleNotFoundError(name='triton._utils')\n")
++    elif damage == "foreign":
++        (package / "__init__.py").write_text("import missing_foreign_module\n")
++    elif damage == "symbol":
++        (extension / "libtriton.py").touch()
++    elif damage == "library":
++        (extension / "libtriton.so").touch()
++    elif damage in {"compiler", "driver", "initializer", "plugin"}:
++        _backend_registry(package, damage)
++    monkeypatch.syspath_prepend(str(tmp_path))
++    monkeypatch.setattr(sys, "platform", "linux")
++    monkeypatch.setattr(torch.version, "cuda", "13.2")
++    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (8, 9))
++    load = brightness_contrast._volume_cuda_module
++    load.cache_clear()
++    try:
++        with patch.dict(sys.modules):
++            for name in tuple(sys.modules):
++                if name.startswith("triton.") or name in {"triton", "albumentations.batch._brightness_contrast_cuda"}:
++                    sys.modules.pop(name, None)
++            device = torch.device("cuda:0")
++            if damage in {"explicit", "foreign", "initializer", "plugin"}:
++                with pytest.raises(ModuleNotFoundError):
++                    load(device)
++                assert load.cache_info().currsize == 0
++                return
++            assert load(device) is None
++            assert load(device) is None
++            assert load.cache_info().hits == 1
++    finally:
++        load.cache_clear()
++
++
++@pytest.mark.parametrize("tool", ["missing", "unusable", "cache", "cwd", "hook", "reject", "cancel", "foreign"])
++def test_volume_configured_tool_fallback(
++    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++    tool: str,
++) -> None:
++    cuda, values, plan = cuda_volume
++    compiler = tmp_path / "gcc-13"
++    if tool == "unusable":
++        compiler.write_text("not executable")
++    elif tool in {"reject", "cancel", "foreign"}:
++        status = 143 if tool == "cancel" else 1
++        compiler.write_text(f"#!/bin/sh\nexit {status}\n")
++        compiler.chmod(0o700)
++    monkeypatch.setenv("CC", str(compiler))
++    cuda._volume_kernels.cache_clear()
++    expected = _compose_reference(values, plan)
++    state = _global_states(values.device)
++
++    build = pytest.importorskip("triton.runtime.build")
++    # Isolate Triton's compiler selection without replacing the build or process launch.
++    monkeypatch.setattr(build, "_find_compiler", lru_cache(build._find_compiler.__wrapped__))
++
++    def prepare(*args: Any, **kwargs: Any) -> None:
++        if tool == "cache":
++            (tmp_path / "gcc").read_bytes()
++        if tool == "cwd":
++            subprocess.run([sys.executable, "-V"], cwd=tmp_path / "gcc", check=True, timeout=5)
++        if tool == "hook":
++            subprocess.run([str(compiler), "--version"], check=True, timeout=5)  # noqa: S603
++        if tool == "foreign":
++            subprocess.check_call([str(compiler), "unrelated.c"], timeout=5)  # noqa: S603
++        build._build("fixture", str(tmp_path / "test.c"), str(tmp_path), [], [], [], [])
++
++    with (
++        patch.object(cuda._partial_sums_kernel, "warmup", side_effect=prepare) as warm,
++        patch.object(
++            brightness_contrast, "_apply_volume_portable", wraps=brightness_contrast._apply_volume_portable
++        ) as portable,
++    ):
++        if tool in {"cache", "cwd", "hook", "cancel", "foreign"}:
++            error = subprocess.CalledProcessError if tool in {"cancel", "foreign"} else FileNotFoundError
++            with pytest.raises(error):
++                apply_brightness_contrast(values, plan)
++            portable.assert_not_called()
++            warm.assert_called_once()
++        else:
++            first = apply_brightness_contrast(values, plan)
++            second = apply_brightness_contrast(values, plan)
++            assert first.data_ptr() != second.data_ptr()
++            for result in (first, second):
++                torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
++            assert warm.call_count == portable.call_count == 2
++            replacement = str(tmp_path / "replacement-cc")
++            monkeypatch.setenv("CC", replacement)
++            assert build._find_compiler("c") == replacement
++    assert cuda._volume_kernels.cache_info().currsize == 0
++    monkeypatch.undo()
++    with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
++        torch.testing.assert_close(apply_brightness_contrast(values, plan), expected, rtol=0, atol=2**-10)
++    assert all(torch.equal(a, b) for a, b in zip(state, _global_states(values.device), strict=True))
++
++
++def test_volume_assembler_version_retry(
++    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan],
++    tmp_path: Path,
++    monkeypatch: pytest.MonkeyPatch,
++) -> None:
++    cuda, values, _ = cuda_volume
++    knobs = pytest.importorskip("triton.knobs")
++    selector = knobs.env_nvidia_tool("ptxas")
++    tool = tmp_path / "ptxas"
++    selector.default_path = str(tool)
++    monkeypatch.delenv(selector.key, raising=False)
++    # Isolate the version cache from the real assembler used in other tests.
++    lookup = lru_cache(knobs.NvidiaTool.from_path.__wrapped__)
++    monkeypatch.setattr(knobs.NvidiaTool, "from_path", staticmethod(lookup))
++    with patch.object(cuda, "_volume_kernels", side_effect=lambda *_: selector.get()):
++        assert cuda._prepare_volume(values) is None
++    tool.write_text("#!/bin/sh\necho 'release 13.2'\n")
++    tool.chmod(0o700)
++    assert selector.get().version == "13.2"
++
++
++@pytest.mark.parametrize("stage", [0, 1, 2])
++@pytest.mark.parametrize("kind", ["memory", "cuda", "system", "signal", "ordinary"])
++@pytest.mark.parametrize("explicit", [True, False])
++def test_volume_wrapped_compiler_failure(
++    cuda_volume: tuple[Any, torch.Tensor, BrightnessContrastPlan], stage: int, kind: str, explicit: bool
++) -> None:
++    cuda, values, plan = cuda_volume
++    kernels = (cuda._partial_sums_kernel, cuda._slice_offsets_kernel, cuda._volume_blend_kernel)
++    cuda._volume_kernels.cache_clear()
++    problems = {
++        "memory": MemoryError(),
++        "cuda": torch.OutOfMemoryError(),
++        "system": OSError(errno.ENOMEM, "no memory"),
++        "signal": subprocess.CalledProcessError(-15, ["ptxas"]),
++        "ordinary": ValueError("compilation"),
++    }
++    cause = problems[kind]
++
++    def fail(*args: Any, **kwargs: Any) -> None:
++        try:
++            Mock(side_effect=cause)()
++        except Exception as error:
++            wrapper = (
++                cuda.COMPILATION_ERRORS[0](None, None, "jit")
++                if kind != "signal"
++                else cuda.COMPILATION_ERRORS[-1]("ptxas")
++            )
++            raise wrapper from (error if explicit else None)
++
++    expected = _compose_reference(values, plan)
++    with patch.object(kernels[stage], "warmup", side_effect=fail) as warm:
++        try:
++            Mock(side_effect=MemoryError("unrelated caller"))()
++        except MemoryError:
++            if kind == "ordinary":
++                result = apply_brightness_contrast(values, plan)
++                torch.testing.assert_close(result, expected, rtol=0, atol=2**-10)
++            else:
++                with (
++                    patch.object(torch, "empty_like", side_effect=AssertionError),
++                    patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError),
++                    pytest.raises(type(cause)) as caught,
++                ):
++                    apply_brightness_contrast(values, plan)
++                assert caught.value is cause
++        warm.assert_called_once()
++    assert cuda._volume_kernels.cache_info().currsize == 0
++    with patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError):
++        torch.testing.assert_close(apply_brightness_contrast(values, plan), expected, rtol=0, atol=2**-10)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize(
++    ("leading", "following"),
++    [
++        ("brightness_contrast", "brightness_contrast"),
++        ("brightness_contrast", "flip"),
++        ("brightness_contrast", "gamma"),
++        ("brightness_contrast", "d4"),
++        ("brightness_contrast", "random_resized_crop"),
++        ("brightness_contrast", "erasing"),
++        ("brightness_contrast", "coarse_dropout"),
++        ("brightness_contrast", "mixup"),
++        ("brightness_contrast", "cutmix"),
++        ("cutmix", "brightness_contrast"),
++    ],
++)
++def test_cuda_concurrent_sampling(leading: str, following: str) -> None:
++    device = torch.device("cuda:0")
++    shared = _generator(device)
++    peer = shared.clone_state()
++    states = _global_states(device)
++    entered, started, release = Event(), Event(), Event()
++    rand = torch.rand
++    size = {"height": 17, "width": 19}
++    options: dict[str, dict[str, Any]] = {
++        "flip": {"direction": "horizontal"},
++        "random_resized_crop": size,
++        "erasing": size,
++        "coarse_dropout": size,
++        "mixup": {"alpha": 1.0},
++        "cutmix": {**size, "alpha": 1.0},
++    }
++
++    def run(name: str, generator: torch.Generator) -> Any:
++        sample = getattr(batch, "sample_" + name)
++        return sample(batch_size=17, device=device, generator=generator, **options.get(name, {}))
++
++    def compete() -> Any:
++        acquired = _sampling._CUDA_SAMPLE_LOCK.acquire(blocking=False)
++        if acquired:
++            _sampling._CUDA_SAMPLE_LOCK.release()
++        started.set()
++        assert not acquired
++        return run(following, shared)
++
++    def pause(*args: Any, **kwargs: Any) -> torch.Tensor:
++        if not entered.is_set():
++            # After cloning in BrightnessContrast, or between donor sampling and centers in CutMix.
++            assert args[0] == ((17, 2) if leading == "cutmix" else (3, 17))
++            entered.set()
++            assert release.wait(10)
++        return rand(*args, **kwargs)
++
++    with ThreadPoolExecutor(max_workers=2) as pool, patch.object(torch, "rand", pause):
++        first = pool.submit(run, leading, shared)
++        try:
++            assert entered.wait(10)
++            second = pool.submit(compete)
++            assert started.wait(10)
++            # Give an unprotected sibling the opportunity to consume the original state.
++            with pytest.raises(TimeoutError):
++                second.result(timeout=0.1)
++        finally:
++            release.set()
++        actual = first.result(timeout=10), second.result(timeout=10)
++    expected = run(leading, peer), run(following, peer)
++    torch.cuda.synchronize()
++    for result, control in zip(actual, expected, strict=True):
++        for field in fields(control):
++            observed, wanted = getattr(result, field.name), getattr(control, field.name)
++            if isinstance(wanted, torch.Tensor):
++                assert torch.equal(observed, wanted)
++            else:
++                assert observed == wanted
++    assert torch.equal(shared.get_state(), peer.get_state())
++    assert torch.equal(torch.rand(17, device=device, generator=shared), torch.rand(17, device=device, generator=peer))
++    assert all(torch.equal(a, b) for a, b in zip(states, _global_states(device), strict=True))
++
++
++@pytest.mark.parametrize(("rows", "dark"), [(512, 0.25), (528, 0.25), (16384, 3 / 2**17)])
++def test_volume_cuda_spatial_precision(triton_cuda: Any, rows: int, dark: float) -> None:
++    cuda = pytest.importorskip("albumentations.batch._brightness_contrast_cuda")
++    source = torch.ones((1, 1, 1, rows, 1024), device="cuda", dtype=torch.float16)
++    bands = source.view(16, -1)
++    bands[:, bands.size(1) // 2 :] = dark
++    plan = _volume_plan(source.device, [1.0], [0.0])
++    for values in (source, source.flip(-2)):
++        mean = values.double().mean()
++        launches = [Mock(wraps=handle) for handle in cuda._volume_kernels(values.device, values.shape)]
++        with (
++            patch.object(cuda, "_prepare_volume", return_value=launches),
++            patch.object(brightness_contrast, "_apply_volume_portable", side_effect=AssertionError),
++        ):
++            result = apply_brightness_contrast(values, plan)
++        torch.cuda.synchronize()
++        assert [launch.call_count for launch in launches] == [1, 1, 1]
++        torch.testing.assert_close(launches[1].call_args.args[2].double().squeeze(), mean, rtol=0, atol=1e-5)
++        torch.testing.assert_close(result, mean.half().expand_as(values), rtol=0, atol=2**-10)
++        with patch.object(brightness_contrast, "_volume_cuda_module", return_value=None):
++            portable = apply_brightness_contrast(values, plan)
++        torch.testing.assert_close(portable, mean.half().expand_as(values), rtol=0, atol=2**-10)
++
++
++@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
++@pytest.mark.parametrize("widen", [True, False])
++def test_volume_cuda_transient_widening(widen: bool) -> None:
++    values = torch.full((4, 3, 8, 128, 128), 0.25, device="cuda", dtype=torch.float16)
++    plan = _volume_plan(values.device, [2.0] * 4, [0.5] * 4)
++    assert 4 * values.numel() < _workspace_limit(values, native=False)
++    portable = brightness_contrast._apply_volume_portable
++
++    def early_cast(x: torch.Tensor, brightness: torch.Tensor, contrast: torch.Tensor) -> torch.Tensor:
++        temporary = x.float() if widen else x.expand(2, *x.shape)
++        del temporary
++        return portable(x, brightness, contrast)
++
++    with (
++        patch.object(brightness_contrast, "_volume_cuda_module", return_value=None),
++        patch.object(brightness_contrast, "_apply_volume_portable", early_cast),
++        pytest.raises(AssertionError, match="widened the entire half batch") if widen else nullcontext(),
++    ):
++        volume_cuda_allocations(
++            lambda: apply_brightness_contrast(values, plan),
++            (values, plan.brightness, plan.contrast),
++            owner=brightness_contrast,
++            method="_apply_volume_portable",
++            native=False,
++        )
+diff --git a/tests/test_batch_cutmix.py b/tests/test_batch_cutmix.py
+index 9e74bc7ec6f40b7e1c2f8b16455a33e3bb5bbde0..a5320cf4ac80fb5905906e4af3b315edd35ac328 100644
+--- a/tests/test_batch_cutmix.py
++++ b/tests/test_batch_cutmix.py
+@@ -3,13 +3,15 @@
+ from __future__ import annotations
+ 
+ import sys
++from typing import Any
+ from unittest.mock import patch
+ 
+ import pytest
+ import torch
+ 
+ import albumentations.batch.cutmix as cutting
+-from albumentations.batch import CutMixPlan, apply_cutmix, apply_mixup, sample_cutmix
++import albumentations.batch.mixup as mixing
++from albumentations.batch import CutMixPlan, _sampling, apply_cutmix, apply_mixup, sample_cutmix
+ from albumentations.batch.mixup import MixingMode
+ 
+ CPU = torch.device("cpu")
+@@ -35,6 +37,51 @@ def _pasted(values: torch.Tensor, plan: CutMixPlan) -> torch.Tensor:
+     return result
+ 
+ 
++@pytest.mark.parametrize("mode", ["pair", "element", "batch"])
++def test_cutmix_uses_one_sampling_section_for_donors_and_centers(mode: MixingMode) -> None:
++    # Exercise the CUDA synchronization policy on CPU without changing the actual random draws.
++    draws: list[str] = []
++    randperm, rand = torch.randperm, torch.rand
++
++    def donors(*args: Any, **kwargs: Any) -> torch.Tensor:
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
++        draws.append("donors")
++        return randperm(*args, **kwargs)
++
++    def centers(*args: Any, **kwargs: Any) -> torch.Tensor:
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
++        draws.append("centers")
++        return rand(*args, **kwargs)
++
++    with (
++        patch.object(cutting, "_is_cuda_generator", return_value=True) as lock,
++        patch.object(mixing, "_sample_cuda_mixup", side_effect=AssertionError("nested acquisition")),
++        patch.object(torch, "randperm", donors),
++        patch.object(torch, "rand", centers),
++    ):
++        _draw(5, 11, 13, mode=mode)
++    lock.assert_called_once()
++    assert draws == ["donors", "centers"]
++    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
++
++
++@pytest.mark.parametrize(
++    ("batch_size", "alpha", "mode"),
++    [(0, 1.0, "pair"), (4, 0.0, "batch"), (5, float("inf"), "element"), (4, 1.0, "unknown")],
++)
++def test_cutmix_validates_before_sampling(batch_size: int, alpha: float, mode: MixingMode) -> None:
++    generator = torch.Generator().manual_seed(137)
++    before = generator.get_state()
++    with (
++        patch.object(cutting, "_is_cuda_generator", side_effect=AssertionError),
++        pytest.raises(ValueError, match="Mixing"),
++    ):
++        sample_cutmix(
++            batch_size=batch_size, alpha=alpha, height=11, width=13, device=CPU, generator=generator, mode=mode
++        )
++    assert torch.equal(generator.get_state(), before)
++
++
+ @pytest.mark.parametrize("mode", ["pair", "element", "batch"])
+ @pytest.mark.parametrize("shape", [(5, 3, 11, 13), (4, 9, 7), (3, 2, 4, 6, 5)])
+ def test_cutmix_pastes_the_donor_box_and_reports_the_surviving_area(mode: MixingMode, shape: tuple[int, ...]) -> None:
+diff --git a/tests/test_batch_gain_bias.py b/tests/test_batch_gain_bias.py
+index 41d840e3c2be36eebfa8ca4efec80fc787c72611..b57966597cf74795f97139e55e3d06f48d101e2f 100644
+--- a/tests/test_batch_gain_bias.py
++++ b/tests/test_batch_gain_bias.py
+@@ -15,7 +15,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
+ 
+ import albumentations as A
+ from albumentations import batch
+-from albumentations.batch import gamma
++from albumentations.batch import _sampling
+ from tests.helpers.tensor_memory import measure_peak_tensor_bytes
+ 
+ if TYPE_CHECKING:
+@@ -194,14 +194,14 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
+     rand = torch.rand
+ 
+     def clone() -> torch.Generator:
+-        assert gamma._CUDA_SAMPLE_LOCK.locked()
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
+         steps.append("clone")
+         return source.clone_state()
+ 
+     def draw(
+         size: int | tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype
+     ) -> torch.Tensor:
+-        assert gamma._CUDA_SAMPLE_LOCK.locked()
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
+         assert device == handle.device
+         steps.append("draw")
+         if steps.count("draw") == fail_at:
+@@ -209,7 +209,7 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
+         return rand(size, generator=generator, dtype=dtype)
+ 
+     def commit(state: torch.Generator) -> None:
+-        assert gamma._CUDA_SAMPLE_LOCK.locked()
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
+         steps.append("commit")
+         source.set_state(state.get_state())
+ 
+@@ -220,17 +220,46 @@ def test_cuda_sampling_shares_gamma_lock_on_cpu(
+         with pytest.raises(torch.OutOfMemoryError, match="draw failed"):
+             _draw(mode, handle, p=p)
+         assert steps == ["clone"] + ["draw"] * fail_at
+-        assert not gamma._CUDA_SAMPLE_LOCK.locked()
++        assert not _sampling._CUDA_SAMPLE_LOCK.locked()
+         assert torch.equal(source.get_state(), _generator("cpu").get_state())
+         steps.clear()
+         fail_at = None
+     actual = _draw(mode, handle, p=p)
+     assert steps == ["clone"] + ["draw"] * (2 if p < 1 else 1) + ["commit"]
+-    assert not gamma._CUDA_SAMPLE_LOCK.locked()
++    assert not _sampling._CUDA_SAMPLE_LOCK.locked()
+     assert torch.equal(_field(actual), _field(expected))
+     assert torch.equal(source.get_state(), peer.get_state())
+ 
+ 
++@pytest.mark.parametrize("mode", MODES)
++def test_cuda_sampling_reentry_on_cpu(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
++    handle = Mock(spec=torch.Generator, device=torch.device("cuda:0"))
++    owner = _generator("cpu")
++    peer = owner.clone_state()
++    expected = _draw(mode, peer, p=1)
++    handle.clone_state.side_effect = owner.clone_state
++    handle.graphsafe_set_state.side_effect = lambda private: owner.set_state(private.get_state())
++    rand = torch.rand
++
++    def draw(
++        size: int | tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype
++    ) -> torch.Tensor:
++        values = rand(size, generator=generator, dtype=dtype)
++        # Fail before trying to acquire an unguarded, non-reentrant lock on the same thread.
++        assert _sampling._sampling_state.active
++        if handle.clone_state.call_count == 1:
++            batch.sample_flip(batch_size=9, direction="horizontal", device=device, generator=handle)
++        return values
++
++    monkeypatch.setattr(torch, "rand", draw)
++    with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
++        _draw(mode, handle, p=1)
++    handle.graphsafe_set_state.assert_not_called()
++    actual = _draw(mode, handle, p=1)
++    assert torch.equal(_field(actual), _field(expected))
++    assert torch.equal(owner.get_state(), peer.get_state())
++
++
+ @pytest.mark.parametrize("device", DEVICES)
+ @pytest.mark.parametrize("mode", MODES)
+ @pytest.mark.parametrize("p", [0, 0.5, 1])
+diff --git a/tests/test_batch_gamma.py b/tests/test_batch_gamma.py
+index 5b825e51288be51b0d74609985390bf8ed9921a0..1e8c017cdc062876144aae29f00af5fb3ffe8772 100644
+--- a/tests/test_batch_gamma.py
++++ b/tests/test_batch_gamma.py
+@@ -29,7 +29,7 @@ import pytest
+ import torch
+ 
+ from albumentations.augmentations.pixel.functional import gamma_transform
+-from albumentations.batch import GammaPlan, apply_gamma, gamma, sample_gamma
++from albumentations.batch import GammaPlan, _sampling, apply_gamma, gamma, sample_gamma
+ from tests.helpers.tensor_memory import measure_peak_tensor_bytes
+ 
+ if TYPE_CHECKING:
+@@ -2427,8 +2427,15 @@ def test_gamma_cuda_draws_hold_the_sample_lock(probability: float, monkeypatch:
+     # Cloning, rebinding and drawing must be one critical section, or concurrent callers roll back a shared generator.
+     steps: list[tuple[str, bool]] = []
+ 
++    def locked_by_sampler() -> bool:
++        # A reentrant lock allows its owner to acquire it again. Probe from a different thread.
++        if not _sampling._CUDA_SAMPLE_LOCK.acquire(blocking=False):
++            return True
++        _sampling._CUDA_SAMPLE_LOCK.release()
++        return False
++
+     def record(step: str) -> None:
+-        steps.append((step, gamma._CUDA_SAMPLE_LOCK.locked()))
++        steps.append((step, peer.submit(locked_by_sampler).result(timeout=5)))
+ 
+     generator = SimpleNamespace(clone_state=lambda: record("clone"), graphsafe_set_state=lambda _state: record("set"))
+     exponents = SimpleNamespace(
+@@ -2436,7 +2443,9 @@ def test_gamma_cuda_draws_hold_the_sample_lock(probability: float, monkeypatch:
+     )
+     monkeypatch.setattr(torch, "rand", lambda *_args, **_kwargs: record("rand"))
+ 
+-    gamma._sample_cuda_draws(exponents, 0.5, 1.5, probability, generator)
++    with ThreadPoolExecutor(max_workers=1) as peer:
++        gamma._sample_cuda_draws(exponents, 0.5, 1.5, probability, generator)
++        assert not peer.submit(locked_by_sampler).result(timeout=5)
+ 
+     expected = ["clone", "set", "uniform"] + (["rand"] if probability < 1 else [])
+     assert steps == [(step, True) for step in expected]
+diff --git a/tests/test_batch_sampling.py b/tests/test_batch_sampling.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..515b5284669b5c34d3d788bcb83225445e7cca53
+--- /dev/null
++++ b/tests/test_batch_sampling.py
+@@ -0,0 +1,104 @@
++"""Shared CUDA sampling protocol, exercised without a CUDA device."""
++
++import sys
++from concurrent.futures import ThreadPoolExecutor
++from typing import Any
++from unittest.mock import Mock, patch
++
++import pytest
++import torch
++
++from albumentations.batch import _sampling, sample_brightness_contrast, sample_flip
++
++
++@pytest.mark.parametrize("inner", ["flip", "brightness_contrast"])
++@pytest.mark.parametrize("propagate", [False, True])
++def test_cuda_sampling_reentry_and_recovery(inner: str, propagate: bool) -> None:
++    # Forward a real CPU draw on the private copy, then invoke another sampler before publication.
++    device = torch.device("cuda:0")
++    handle = Mock(spec=torch.Generator, device=device)
++    owner = torch.Generator().manual_seed(137)
++    reference = owner.clone_state()
++    handle.clone_state.side_effect = owner.clone_state
++    rand = torch.rand
++
++    def publish(private: torch.Generator) -> None:
++        assert _sampling._CUDA_SAMPLE_LOCK.locked()
++        owner.set_state(private.get_state())
++
++    handle.graphsafe_set_state.side_effect = publish
++
++    def attempt() -> bool:
++        if not _sampling._CUDA_SAMPLE_LOCK.acquire(blocking=False):
++            return False
++        _sampling._CUDA_SAMPLE_LOCK.release()
++        return True
++
++    def sample() -> None:
++        if inner == "flip":
++            sample_flip(batch_size=17, direction="horizontal", device=device, generator=handle)
++        else:
++            sample_brightness_contrast(batch_size=17, device=device, generator=handle, p=0)
++
++    def draw(
++        size: tuple[int, ...], *, generator: torch.Generator, device: torch.device, dtype: torch.dtype
++    ) -> torch.Tensor:
++        assert device == handle.device
++        draws = rand(size, generator=generator, dtype=dtype)
++        assert not peer.submit(attempt).result(timeout=5)
++        with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
++            sample()
++        if propagate:
++            sample()
++        return draws
++
++    @_sampling._cuda_sampling
++    def retry() -> None:
++        sample_flip(batch_size=4, direction="horizontal", device="cpu", generator=torch.Generator().manual_seed(137))
++
++    with ThreadPoolExecutor(max_workers=1) as peer:
++        with patch.object(torch, "rand", draw):
++            if propagate:
++                with pytest.raises(RuntimeError, match="Reentrant CUDA sampling"):
++                    sample_brightness_contrast(batch_size=17, device=device, generator=handle)
++                handle.graphsafe_set_state.assert_not_called()
++            else:
++                sample_brightness_contrast(batch_size=17, device=device, generator=handle)
++                handle.graphsafe_set_state.assert_called_once()
++                rand((3, 17), generator=reference)
++        handle.clone_state.assert_called_once()
++        assert torch.equal(owner.get_state(), reference.get_state())
++        assert peer.submit(attempt).result(timeout=5)
++        retry()
++        peer.submit(retry).result(timeout=5)
++
++
++def test_interrupt_after_cuda_draw_releases_lock_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
++    # Isolate a potential leaked lock so a regression cannot block the rest of the suite.
++    from threading import Lock
++
++    lock = Lock()
++    monkeypatch.setattr(_sampling, "_CUDA_SAMPLE_LOCK", lock)
++    monkeypatch.setattr(_sampling, "_sampling_state", _sampling._SamplingState())
++    finished = False
++
++    @_sampling._cuda_sampling
++    def draw() -> None:
++        nonlocal finished
++        assert lock.locked()
++        finished = True
++
++    def interrupt(frame: Any, event: str, _arg: Any) -> Any:
++        if finished and frame.f_code is draw.__code__ and event == "line":
++            raise KeyboardInterrupt
++        return interrupt
++
++    previous = sys.gettrace()
++    try:
++        sys.settrace(interrupt)
++        with pytest.raises(KeyboardInterrupt):
++            draw()
++    finally:
++        sys.settrace(previous)
++    assert not lock.locked()
++    draw()

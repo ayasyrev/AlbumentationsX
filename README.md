@@ -1,5 +1,18 @@
 # AlbumentationsX #1321 · inclusive horizontal box thresholds
 
+## Comparison with main after integration
+
+[Current results](merged/README.md) · [162 entries](merged/cells.csv) · [3,260 raw blocks](merged/blocks.csv)
+
+The `--merged` option compares upstream `b9d5c5d9b1fd8ed0c521f5606f6b3eae2c0ea181` with the merged PR head `9382151cba33c97b7ef49156a29af5883e7cf5fe`. The following commands use the same [inputs](measurements.md), Python 3.11 and [pinned CPU dependencies](environment.txt) as the earlier measurements. Use a full clone of the fork and change CPU 3 if needed. The first command verifies the original and merged data offline. The second runs the 141 main cases and 20 extra controls against the current base.
+
+```bash
+uv run --no-project --python 3.11 benchmark.py verify --merged
+uv run --no-project --python 3.11 benchmark.py run --merged --cpu 3 --output rerun
+```
+
+## Original measurements before integration
+
 [Read the results and input recipes](measurements.md) · [Summary CSV](cells.csv) · [Raw times in nanoseconds](blocks.csv)
 
 ## Verify the reported numbers offline
@@ -58,7 +71,7 @@ The pinned profile reproduces the original comparison. Earlier exploratory imple
 
 [399 entries](replication/cells.csv) · [8,160 raw blocks](replication/blocks.csv)
 
-The full command ran on the same machine, CPU 3, with the same revisions and package versions. It checked the same 390 inputs, then repeated nine comparisons. This run tests the portable script. The [original tables](measurements.md) keep their original values.
+The original command ran on the same machine, CPU 3, with the same revisions and package versions. It checked the same 390 inputs, then repeated nine comparisons. This run tests the portable script. The [original tables](measurements.md) keep their original values.
 
 - Against the branch base, every matched call stayed below the 5% threshold. The three-box rounded-deficit area case again changed from three survivors to one and took 14.866 → 34.915 µs. The additional direct COCO crop control measured +1.95%.
 - Against the parent, YOLO height measured +0.87% directly. One YOLO Compose comparison with all minima measured +5.52% and then +4.46%. No Compose slowdown remained above 5% on repeat.

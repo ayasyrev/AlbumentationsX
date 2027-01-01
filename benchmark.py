@@ -23,6 +23,10 @@ REVS = {
     "REF": "53ef701d5e50504fd3936fc79502da3a42c14c7d",
     "B": "56321f3e1af98f9c4f09017e6562cfd0459c081e",
 }
+MERGED_REVS = {
+    "A": "b9d5c5d9b1fd8ed0c521f5606f6b3eae2c0ea181",
+    "B": "9382151cba33c97b7ef49156a29af5883e7cf5fe",
+}
 FIELDS = "reference stage phase case pairs_or_blocks base_us candidate_us speedup paired_ratio decision".split()
 RAW = "stage phase case block order side ns count".split()
 CHANGED = {"issue", "fractional-origin", "rounded-deficit", "native-deficit", "overhang"}
@@ -168,6 +172,8 @@ def launch(args):
         cmd = [python, "-I", "-B", Path(__file__).resolve(), "_worker", "--output", out]
         if args.cpu is not None:
             cmd.extend(["--cpu", str(args.cpu)])
+        if args.merged:
+            cmd.append("--merged")
         if args.check_only:
             cmd.append("--check-only")
         if args.case:
@@ -265,6 +271,8 @@ def worker(args):
     (args.output / "run.json").write_text(json.dumps(info, indent=2) + "\n")
     cases = defaultdict(list)
     for cell in read_csv(HERE / "cells.csv"):
+        if args.merged and cell["stage"] not in ("B3", "controls"):
+            continue
         if cell["phase"].endswith("-confirm"):
             continue
         if args.case and cell["case"] != args.case:
@@ -301,7 +309,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["verify", "run", "_worker"])
     parser.add_argument(
-        "--repo", type=Path, default=Path.cwd(), help="Git clone containing all three revisions"
+        "--repo", type=Path, default=Path.cwd(), help="Git clone containing the selected revisions"
     )
     parser.add_argument("--output", type=Path, default=Path("rerun"), help="New directory for this run")
     parser.add_argument("--cpu", type=int, help="Pin the worker to an available Linux CPU")
@@ -311,11 +319,27 @@ if __name__ == "__main__":
     parser.add_argument(
         "--check-only", action="store_true", help="Build and check both sides without timing"
     )
+    parser.add_argument(
+        "--merged", action="store_true", help="Compare the merged branch to its upstream parent"
+    )
     options = parser.parse_args()
-    if options.mode == "verify":
-        verify(HERE)
+    if options.mode != "_worker":
+        original = verify(HERE)
+    if options.merged:
+        REVS = MERGED_REVS
+    if options.mode == "verify" and options.merged:
+        merged = verify(HERE / "merged", original=False)
+
+        def initial(rows):
+            return {
+                (row["stage"], row["phase"], row["case"])
+                for row in rows
+                if row["stage"] in ("B3", "controls") and not row["phase"].endswith("-confirm")
+            }
+
+        assert len(merged) == 161 + sum(r["phase"].endswith("-confirm") for r in merged)
+        assert initial(merged) == initial(original)
     elif options.mode == "run":
-        verify(HERE)
         launch(options)
-    else:
+    elif options.mode == "_worker":
         worker(options)
